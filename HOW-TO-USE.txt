@@ -1,60 +1,40 @@
 After Effects MCP - How To Use
+(Full documentation: README.md)
 
 1) Prerequisites
-- Adobe After Effects installed.
-- Node.js installed.
-- In After Effects: Edit > Preferences > Scripting & Expressions > enable "Allow Scripts to Write Files and Access Network".
+- Adobe After Effects and Node.js 18 or later.
+- In After Effects: Edit > Preferences > Scripting & Expressions >
+  enable "Allow Scripts to Write Files and Access Network", then restart After Effects.
 
-2) Build and install bridge
-- Open terminal in this project folder.
-- Run: npm install
-- Run: npm run build
-- Run: npm run install-bridge
+2) Install
+- In this folder run: npm install        (also builds)
+- Then run:            npm run install-bridge
 
-3) Start server from Claude/Desktop config
-Use this command setup in your MCP config:
-- command: C:\Program Files\nodejs\node.exe
-- args: C:\Users\llama\Documents\Projects\AEMCP\build\index.js
+3) Add the server to your MCP client
+- command: node
+- args:    <absolute path to this folder>/build/index.js
+- Claude Code: claude mcp add -s user AfterEffectsMCP -- node "<absolute path>/build/index.js"
 
-4) Open bridge panel in After Effects
-- Restart After Effects after install.
-- Open: Window > mcp-bridge-auto.jsx
-- Keep this panel open while using MCP tools.
+4) Open the bridge panel in After Effects
+- Window > mcp-bridge-auto.jsx
+- Keep it open with "Auto-run commands" ticked.
 
-5) Basic workflow
-- Call a tool (for example: getProjectInfo, listLayerEffects, apply-effect).
-- If tool is queued, call get-results after 1-3 seconds.
-- Some operations may finish after the tool timeout; get-results usually contains final output.
+5) Check it works
+- Ask the assistant to run check-bridge, then describe-comp.
+- Tools wait for their result. get-results is only needed after a timeout.
+- Every change is one undo step in After Effects ("MCP: <command>").
 
-6) Recommended tools
-- Project/layers: run-script (getProjectInfo, listCompositions, getLayerInfo)
-- Effects: apply-effect, list-layer-effects, set-effect-property, remove-effect
-- Presets: list-presets, search-presets, apply-preset
-- Layer utils: create-adjustment-layer, center-layers, get-layer-clip-frames
-- Markers/audio: add-marker, add-markers-bulk, set-audio-levels, get-audio-info, analyze-audio-waveform
+6) Common issues
+- "did not pick up the command": the panel is closed, Auto-run is off,
+  the scripting preference is off, or a dialog is open in After Effects.
+- Timeout: the command may still finish; call get-results.
+- Server does not start: run npm run build and check the path in your client settings.
 
-7) Audio waveform to markers workflow
-- Step 1: get-audio-info for your target layer (copy sourceFilePath from result).
-- Step 2: analyze-audio-waveform with that file path.
-- Step 3: use returned peakTimes to build markers[] and call add-markers-bulk.
+7) Files
+- Bridge folder: <Documents>/ae-mcp-bridge (ae_command.json, ae_mcp_result.json)
+- Animation library: <Documents>/ae-mcp-bridge/animations
 
-8) Common issues
-- "Timed out waiting for bridge result":
-  - Make sure MCP Bridge Auto panel is open in AE.
-  - Run get-results once or twice after timeout.
-- "Result file appears stale":
-  - AE panel is not running or cannot write files.
-  - Re-open panel and verify scripting permission.
-- Server disconnect on startup:
-  - Rebuild with npm run build.
-  - Restart Claude/Desktop so MCP reloads.
-
-9) Useful local paths
-- Commands file: C:\Users\llama\Documents\ae-mcp-bridge\ae_command.json
-- Results file: C:\Users\llama\Documents\ae-mcp-bridge\ae_mcp_result.json
-
-10) Update cycle when code changes
+8) After changing the code
 - npm run build
 - npm run install-bridge
-- Restart After Effects
-- Restart Claude/Desktop MCP client
+- Restart After Effects and your MCP client
