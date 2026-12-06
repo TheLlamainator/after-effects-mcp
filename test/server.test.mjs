@@ -1,0 +1,231 @@
+// End-to-end tests: start the real MCP server over stdio and answer its commands with a fake bridge.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const serverPath = fileURLToPath(new URL("../build/index.js", import.meta.url));
+
+// A 1x1 PNG.
+const PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d4948445200000001000000010806000000" +
+    "1f15c4890000000d49444154789c6360f8cfc0f01f0005000201c9fa6e1e0000000049454e44ae426082",
+  "hex",
+);
+
+function startServer(bridgeDir, env = {}) {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath],
+    env: { ...process.env, AE_MCP_BRIDGE_DIR: bridgeDir, ...env },
+    stderr: "ignore",
+  });
+  const client = new Client({ name: "test", version: "1.0.0" });
+  return client.connect(transport).then(() => client);
+}
+
+/** Polls the command file like the After Effects panel does and answers with handler(command, args). */
+function startFakeBridge(bridgeDir, handler) {
+  const commandFile = path.join(bridgeDir, "ae_command.json");
+  const resultFile = path.join(bridgeDir, "ae_mcp_result.json");
+  const seen = new Set();
+  const commands = [];
+  const timer = setInterval(() => {
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(commandFile, "utf8"));
+    } catch {
+      return;
+    }
+    if (data.status !== "pending" || seen.has(data.id)) {
+      return;
+    }
+    seen.add(data.id);
+    commands.push(data);
+    fs.writeFileSync(commandFile, JSON.stringify({ ...data, status: "running" }));
+    const result = handler(data.command, data.args);
+    const tmp = `${resultFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ ...result, _requestId: data.id, _commandExecuted: data.command, _durationMs: 1 }));
+    fs.renameSync(tmp, resultFile);
+  }, 20);
+  return { stop: () => clearInterval(timer), commands };
+}
+
+function parse(result) {
+  const text = result.content.find((c) => c.type === "text");
+  return JSON.parse(text.text);
+}
+
+let bridgeDir;
+let client;
+let bridge;
+
+before(async () => {
+  bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ae-mcp-bridge-"));
+  bridge = startFakeBridge(bridgeDir, (command, args) => {
+    switch (command) {
+      case "listCompositions":
+        return { status: "success", compositions: [{ id: 7, name: "Main" }] };
+      case "getLayerInfo":
+      case "setProperty":
+      case "applyAnimation":
+      case "batch":
+        return { status: "success", echo: args };
+      case "deleteLayer":
+        return { status: "error", message: "Layer not found with name 'Nope'" };
+      case "exportAnimation":
+        return { status: "success", animation: { format: "ae-mcp-animation", source: { layer: { name: "Box" }, layerType: "shape" }, effects: [], properties: [{ name: "Position" }] } };
+      case "tryChange":
+        for (const frame of args.frames) {
+          for (const file of [frame.beforePath, frame.afterPath]) {
+            if (file) fs.writeFileSync(file, PNG);
+          }
+        }
+        return { status: "success", kept: !!args.keep, reverted: !args.keep, renderedTimes: args.frames.map((f) => f.time) };
+      case "renderFramePreview":
+        fs.writeFileSync(args.outputPath, PNG);
+        return { status: "success", outputPath: args.outputPath, width: 1, height: 1 };
+      default:
+        return { status: "success", command };
+    }
+  });
+  client = await startServer(bridgeDir);
+});
+
+after(async () => {
+  bridge?.stop();
+  await client?.close();
+  fs.rmSync(bridgeDir, { recursive: true, force: true });
+});
+
+test("lists the consolidated tool set", async () => {
+  const { tools } = await client.listTools();
+  const names = tools.map((t) => t.name);
+  for (const expected of ["describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "render-frame-preview", "get-layers", "import-footage", "add-to-render-queue", "check-bridge"]) {
+    assert.ok(names.includes(expected), `missing ${expected}`);
+  }
+  for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation"]) {
+    assert.ok(!names.includes(removed), `${removed} should be gone`);
+  }
+  assert.ok(!names.includes("execute-script"), "execute-script must be off by default");
+  const preview = tools.find((t) => t.name === "render-frame-preview");
+  assert.equal(preview.annotations.readOnlyHint, true);
+  const del = tools.find((t) => t.name === "delete-layer");
+  assert.equal(del.annotations.destructiveHint, true);
+});
+
+test("a tool call waits for its own result", async () => {
+  const result = await client.callTool({ name: "list-compositions", arguments: {} });
+  assert.ok(!result.isError);
+  const data = parse(result);
+  assert.deepEqual(data.compositions, [{ id: 7, name: "Main" }]);
+  assert.equal(data._requestId, undefined, "bookkeeping fields are stripped");
+});
+
+test("arguments reach the bridge unchanged", async () => {
+  const result = await client.callTool({ name: "get-layers", arguments: { compName: "Main" } });
+  assert.deepEqual(parse(result).echo, { compName: "Main" });
+});
+
+test("set-property passes paths and keyframes through", async () => {
+  const args = { layerName: "Box", path: ["ADBE Transform Group", "ADBE Position"], keyframes: [{ time: 0, value: [0, 0], easyEase: true }, { time: 1, value: [100, 0] }] };
+  const result = await client.callTool({ name: "set-property", arguments: args });
+  assert.deepEqual(parse(result).echo, args);
+});
+
+test("batch rejects unknown commands before reaching the bridge", async () => {
+  const result = await client.callTool({ name: "batch", arguments: { commands: [{ command: "executeScript", args: {} }] } });
+  assert.equal(result.isError, true);
+  const ok = await client.callTool({ name: "batch", arguments: { commands: [{ command: "setProperty", args: { path: "Transform/Opacity", value: 50 } }] } });
+  assert.equal(parse(ok).echo.commands[0].command, "setProperty");
+});
+
+test("try-change returns before and after images and cleans up", async () => {
+  const result = await client.callTool({
+    name: "try-change",
+    arguments: { times: [0, 1], commands: [{ command: "setProperty", args: { path: "Transform/Opacity", value: 0 } }] },
+  });
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(result.content.filter((c) => c.type === "image").length, 4);
+  const labels = result.content.filter((c) => c.type === "text").map((c) => c.text);
+  assert.ok(labels.includes("before @ 0s") && labels.includes("after @ 1s"));
+  assert.equal(parse(result).reverted, true);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(fs.readdirSync(bridgeDir).filter((f) => f.startsWith("preview-")), []);
+});
+
+test("save, list and apply an animation through the library", async () => {
+  const saved = await client.callTool({ name: "save-animation", arguments: { layerName: "Box", name: "pop in", description: "test" } });
+  assert.ok(!saved.isError, JSON.stringify(saved));
+  const again = await client.callTool({ name: "save-animation", arguments: { layerName: "Box", name: "pop in" } });
+  assert.equal(again.isError, true, "no silent overwrite");
+  const list = parse(await client.callTool({ name: "list-animations", arguments: {} }));
+  assert.equal(list.animations.length, 1);
+  assert.equal(list.animations[0].name, "pop in");
+  const applied = await client.callTool({ name: "apply-animation", arguments: { name: "pop in", targetLayerNames: ["A", "B"], timeOffset: 0.5 } });
+  const echo = parse(applied).echo;
+  assert.deepEqual(echo.targetLayerNames, ["A", "B"]);
+  assert.equal(echo.animation.properties[0].name, "Position");
+  const missing = await client.callTool({ name: "apply-animation", arguments: { name: "nope", useSelection: true } });
+  assert.equal(missing.isError, true);
+});
+
+test("bridge errors are reported with isError", async () => {
+  const result = await client.callTool({ name: "delete-layer", arguments: { layerName: "Nope" } });
+  assert.equal(result.isError, true);
+  assert.match(parse(result).message, /not found/);
+});
+
+test("concurrent calls each get their own result", async () => {
+  const names = ["A", "B", "C", "D", "E"];
+  const results = await Promise.all(names.map((compName) => client.callTool({ name: "get-layers", arguments: { compName } })));
+  assert.deepEqual(results.map((r) => parse(r).echo.compName), names);
+});
+
+test("render-frame-preview returns a PNG image", async () => {
+  const result = await client.callTool({ name: "render-frame-preview", arguments: { timeInSeconds: 1 } });
+  assert.ok(!result.isError, JSON.stringify(result));
+  const image = result.content.find((c) => c.type === "image");
+  assert.equal(image.mimeType, "image/png");
+  assert.deepEqual(Buffer.from(image.data, "base64"), PNG);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(fs.readdirSync(bridgeDir).filter((f) => f.startsWith("preview-")), [], "preview file is cleaned up");
+});
+
+test("analyze-audio-waveform reports a missing file as an error", async () => {
+  const result = await client.callTool({ name: "analyze-audio-waveform", arguments: { filePath: path.join(bridgeDir, "missing.wav") } });
+  assert.equal(result.isError, true);
+});
+
+test("fails fast with a clear message when no bridge is running", async () => {
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ae-mcp-nobridge-"));
+  const lonely = await startServer(emptyDir, { AE_MCP_PICKUP_TIMEOUT_MS: "400" });
+  try {
+    const started = Date.now();
+    const result = await lonely.callTool({ name: "list-compositions", arguments: {} });
+    assert.equal(result.isError, true);
+    assert.match(parse(result).message, /did not pick up/);
+    assert.ok(Date.now() - started < 5000);
+    const command = JSON.parse(fs.readFileSync(path.join(emptyDir, "ae_command.json"), "utf8"));
+    assert.equal(command.status, "cancelled", "the unclaimed command is withdrawn");
+  } finally {
+    await lonely.close();
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+  }
+});
+
+test("execute-script is only offered when enabled", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ae-mcp-raw-"));
+  const enabled = await startServer(dir, { AE_MCP_ALLOW_RAW_SCRIPTS: "1" });
+  try {
+    const { tools } = await enabled.listTools();
+    assert.ok(tools.some((t) => t.name === "execute-script"));
+  } finally {
+    await enabled.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
