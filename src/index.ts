@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { execFile } from "child_process";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -22,7 +22,8 @@ import { WavError, analyzeWav } from "./wav.js";
 import { EXPRESSION_PRESETS, expressionPreset } from "./expressions.js";
 import { type Rgba, contactSheet, decodePng, drawGrid, drawMarkers, encodePng, resizeToWidth, toGray } from "./image.js";
 import { type GrayFrame, trackPoints } from "./tracker.js";
-import { type Cue, MediaError, type Segment, type Word, buildCues, extractAudio, extractSubtitleStream, findSidecars, formatSrt, parseSubtitles, probe, runHelper } from "./media.js";
+import { type BeatInfo, analyseVideo, grabFrames, sheetJpeg, summarise, videoInfo } from "./video.js";
+import { type Cue, MediaError, SETUP_HINT, findPython, type Segment, type Word, buildCues, extractAudio, extractSubtitleStream, findSidecars, formatSrt, parseSubtitles, probe, runHelper } from "./media.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = "2.1.0";
@@ -37,6 +38,7 @@ Property paths: array from the layer down of matchNames, names or 1-based indexe
 Values: numbers; arrays for multi-dimensional; colors [r,g,b] 0-1; paths {vertices,inTangents?,outTangents?,closed?}; Source Text "text" or {text,font,fontSize,fillColor,strokeColor,strokeWidth,tracking,leading,justification}; markers {comment,duration}.
 Object targets (get/set-attributes, call-method): project, item(itemId|itemName|itemIndex), comp, layer, property(+path), footageSource, renderQueue, renderQueueItem(rqIndex), outputModule(rqIndex,omIndex), viewer, app(read).
 References in values/args: {"$item":id|name} {"$comp":..} {"$layer":id|name} {"$property":path} {"$file":path} {"$folder":path} {"$enum":"BlendingMode.SCREEN"} {"$marker":{..}} {"$ease":{speed,influence}}. Enum attributes accept names ("SCREEN").
+Inspiration: analyze-video (reference) + analyze-clips (user's folder) -> plan a shot list -> build-edit in one call (prompt recreate-style).
 Media: after import-footage, get-subtitles gives timed text (sidecar, embedded or local speech-to-text) and detect-beats gives tempo/beats for cutting to music.
 Workflow: describe-comp to orient; get-selection for "this"; preview (or screenshot) to see results; batch for many steps; try-change to compare options. Image coordinates x scale = comp pixels.`;
 
@@ -332,6 +334,10 @@ Use list-available-effects to search every effect installed (including third-par
 
 ## Effect templates (apply-effect-template)
 ${EFFECT_TEMPLATES.join(", ")}
+
+## Recreating a reference edit
+- analyze-video studies a reference locally (cuts, transitions, pacing, camera moves and easing, look, cuts on the beat) and returns one contact sheet with frames per shot.
+- analyze-clips surveys the user's folder; build-edit assembles the whole edit in one call. The recreate-style prompt walks through it.
 
 ## Subtitles and beats
 - get-subtitles: sidecar .srt/.vtt, embedded subtitle tracks, or local speech-to-text with word timings; writes an .srt and can add a caption layer or markers.
@@ -2332,6 +2338,426 @@ server.registerTool(
       fs.rm(wav, { force: true }, () => {});
     }
   },
+);
+
+// ---------------------------------------------------------------------------
+// Inspiration: analyse a reference edit and the user's clips, then build an edit in one call
+// ---------------------------------------------------------------------------
+
+const ANALYSIS_VERSION = 3;
+const analysisMemory = new Map<string, unknown>();
+
+/** Cached per file (path, size, modified time) and options, in memory and in the bridge folder. */
+async function cached<T>(kind: string, file: string, opts: unknown, make: () => Promise<T>): Promise<T> {
+  const stat = fs.statSync(file);
+  const key = JSON.stringify([ANALYSIS_VERSION, kind, path.resolve(file), stat.size, stat.mtimeMs, opts]);
+  if (analysisMemory.has(key)) return analysisMemory.get(key) as T;
+  const dir = path.join(BRIDGE_DIR, "analysis");
+  const diskFile = path.join(dir, `${createHash("sha1").update(key).digest("hex")}.json`);
+  try {
+    const value = JSON.parse(fs.readFileSync(diskFile, "utf8")) as T;
+    analysisMemory.set(key, value);
+    return value;
+  } catch {
+    /* not cached yet */
+  }
+  const value = await make();
+  analysisMemory.set(key, value);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(diskFile, JSON.stringify(value));
+  } catch {
+    /* cache is optional */
+  }
+  return value;
+}
+
+/** Evenly spread positions inside a span, kept away from the cut at each end. */
+function spread(count: number): number[] {
+  if (count === 1) return [0.5];
+  return Array.from({ length: count }, (_, k) => 0.1 + (0.8 * k) / (count - 1));
+}
+
+function jpegContent(data: Buffer): ImageContent {
+  return { type: "image", data: data.toString("base64"), mimeType: "image/jpeg" };
+}
+
+const VIDEO_EXT = new Set(["mp4", "mov", "m4v", "mkv", "avi", "webm", "mxf", "mts", "m2ts", "wmv", "mpg", "mpeg", "3gp", "gif"]);
+const IMAGE_EXT = new Set(["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp", "heic", "psd", "exr", "tga"]);
+const AUDIO_EXT = new Set(["wav", "mp3", "aac", "m4a", "flac", "ogg", "aif", "aiff", "opus"]);
+
+function listMedia(folder: string, recursive: boolean): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (recursive) walk(full);
+      } else {
+        const ext = path.extname(entry.name).slice(1).toLowerCase();
+        if (VIDEO_EXT.has(ext) || IMAGE_EXT.has(ext) || AUDIO_EXT.has(ext)) out.push(full);
+      }
+    }
+  };
+  walk(folder);
+  return out.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+function kindOf(file: string): "video" | "image" | "audio" {
+  const ext = path.extname(file).slice(1).toLowerCase();
+  return IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : "video";
+}
+
+async function beatsFor(file: string, start: number | undefined, duration: number | undefined, extra?: ToolExtra): Promise<BeatInfo> {
+  return cached("beats", file, { start, duration }, async () => {
+    const wav = tempWav();
+    try {
+      await extractAudio(file, wav, 22050, start || undefined, duration);
+      return await runHelper<BeatInfo & Record<string, unknown>>("beats", { input: wav, offset: start ?? 0 }, helperProgress(extra, "beats"));
+    } finally {
+      fs.rm(wav, { force: true }, () => {});
+    }
+  });
+}
+
+server.registerTool(
+  "analyze-video",
+  {
+    description:
+      "Study a reference/inspiration edit cheaply: cuts, transitions, shot lengths, pacing, camera motion and its easing per shot, look/colour, " +
+      "music tempo and how cuts sit on the beat. Returns numbers plus one contact sheet with several frames per shot (pages for long videos; cached, so more pages are cheap).",
+    inputSchema: {
+      ...mediaSource,
+      start: z.number().min(0).optional(),
+      end: z.number().positive().optional(),
+      sensitivity: z.number().min(0).max(1).optional().describe("Cut detection (0.5); higher finds more"),
+      framesPerShot: z.number().int().min(1).max(6).optional().describe("Default 3 (start, middle, end)"),
+      page: z.number().int().min(1).optional().describe("Contact sheet page (default 1)"),
+      shotsPerPage: z.number().int().min(2).max(40).optional().describe("Default 12"),
+      thumbWidth: z.number().int().min(96).max(400).optional().describe("Default 176"),
+      sheet: z.boolean().optional().describe("Default true"),
+      beats: z.boolean().optional().describe("Analyse the music (default true if Python tools are set up)"),
+      transcribe: z.boolean().optional().describe("Also transcribe speech (voiceover, on-screen talk)"),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const media = await resolveMedia(args);
+      const file = media.filePath;
+      const duration = args.end ? args.end - (args.start ?? 0) : undefined;
+      const aOpts = { start: args.start, duration, sensitivity: args.sensitivity };
+      const progress = progressReporter("analysing", extra as ToolExtra);
+      const analysis = await cached("video", file, aOpts, () =>
+        analyseVideo(file, aOpts, (done, total) => void progress?.(done, `frame ${done}/${total}`)?.catch(() => {})),
+      );
+
+      const notes: string[] = [];
+      let beats: BeatInfo | undefined;
+      if (args.beats !== false && analysis.info.hasAudio) {
+        if (findPython()) {
+          try {
+            beats = await beatsFor(file, args.start, duration, extra as ToolExtra);
+          } catch (error) {
+            notes.push(`Music analysis failed: ${error instanceof Error ? error.message : error}`);
+          }
+        } else if (args.beats) {
+          notes.push(`Music analysis skipped: ${SETUP_HINT}`);
+        }
+      }
+      let transcript: unknown;
+      if (args.transcribe && analysis.info.hasAudio) {
+        const wav = tempWav();
+        try {
+          await extractAudio(file, wav, 16000, args.start || undefined, duration);
+          const r = await runHelper<{ language: string; segments: Segment[] }>("transcribe", { input: wav }, helperProgress(extra as ToolExtra, "transcribing"));
+          const offset = args.start ?? 0;
+          transcript = { language: r.language, lines: r.segments.map((s) => [s.start + offset, s.end + offset, s.text]) };
+        } finally {
+          fs.rm(wav, { force: true }, () => {});
+        }
+      }
+
+      const overview = summarise(analysis, beats);
+      const shots = analysis.shots.filter((s) => !s.black);
+      const content: CallToolResult["content"] = [];
+      const perPage = args.shotsPerPage ?? 12;
+      const pages = Math.max(1, Math.ceil(shots.length / perPage));
+      const page = Math.min(args.page ?? 1, pages);
+      const pageShots = shots.slice((page - 1) * perPage, page * perPage);
+      if (args.sheet !== false && pageShots.length) {
+        const f = args.framesPerShot ?? 3;
+        const fps = analysis.analysedFps;
+        const startIdx = (t: number) => Math.round((t - (args.start ?? 0)) * fps);
+        const wanted = pageShots.map((s) => {
+          const a = startIdx(s.start);
+          const b = Math.max(a + 1, startIdx(s.end));
+          return spread(f).map((p) => Math.min(analysis.frames - 1, a + Math.floor(p * (b - a))));
+        });
+        const grabbed = await grabFrames(file, analysis.info, fps, wanted.flat(), args.thumbWidth ?? 176, args.start);
+        const cells: Array<{ image: Rgba; label: string }> = [];
+        pageShots.forEach((s, i) => {
+          wanted[i].forEach((frame, k) => {
+            const image = grabbed.get(frame);
+            if (image) cells.push({ image, label: k === 0 ? `#${s.index} ${(frame / fps + (args.start ?? 0)).toFixed(1)}s` : `${(frame / fps + (args.start ?? 0)).toFixed(1)}s` });
+          });
+        });
+        if (cells.length) {
+          const perRow = Math.max(1, Math.floor(6 / f)) * f;
+          content.push(jpegContent(await sheetJpeg(cells, Math.min(perRow, cells.length))));
+        }
+      }
+
+      const info = analysis.info;
+      const result = {
+        status: "success",
+        file,
+        duration: info.duration,
+        size: `${info.width}x${info.height}`,
+        fps: info.fps,
+        ...overview,
+        look: analysis.look,
+        shotColumns: ["#", "start", "dur", "in", "camera", "ease", "speed", "activity", "luma", "sat", "colors"],
+        shots: shots.map((s) => [s.index, s.start, s.duration, s.transitionIn, s.camera, s.ease, s.motion, s.activity, s.luma, s.saturation, s.palette.slice(0, 2).join(" ")]),
+        sheet: content.length ? { page, pages, shots: pageShots.length ? `#${pageShots[0].index}-#${pageShots[pageShots.length - 1].index}` : undefined, rows: "each row: frames from start to end of a shot" } : undefined,
+        beats: beats ? { first: beats.beats.slice(0, 16), count: beats.beats.length } : undefined,
+        transcript,
+        notes: notes.length ? notes : undefined,
+      };
+      content.push({ type: "text", text: JSON.stringify(compact(result)) });
+      return { content };
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+server.registerTool(
+  "analyze-clips",
+  {
+    description:
+      "Survey a folder of the user's media for an edit: per clip length, size, audio, shots inside, camera motion, look and colours; images and music listed. " +
+      "One contact sheet with a few frames per clip (labels c<n> <time>). Paged with offset/limit; results are cached.",
+    inputSchema: {
+      folderPath: z.string(),
+      recursive: z.boolean().optional(),
+      offset: z.number().int().min(0).optional(),
+      limit: z.number().int().min(1).max(40).optional().describe("Clips per call (default 12)"),
+      framesPerClip: z.number().int().min(1).max(8).optional().describe("Default 4"),
+      thumbWidth: z.number().int().min(80).max(320).optional().describe("Default 160"),
+      sheet: z.boolean().optional(),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const folder = resolveUserPath(args.folderPath);
+      if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new MediaError(`Folder not found: ${folder}`);
+      const files = listMedia(folder, !!args.recursive);
+      const visual = files.filter((f) => kindOf(f) !== "audio");
+      const audio = files.filter((f) => kindOf(f) === "audio");
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 12;
+      const pageFiles = visual.slice(offset, offset + limit);
+      const perClip = args.framesPerClip ?? 4;
+      const width = args.thumbWidth ?? 160;
+      const progress = progressReporter("clips", extra as ToolExtra);
+      const clips: unknown[] = [];
+      const rows: Array<Array<{ image: Rgba; label: string }>> = [];
+      let n = offset;
+      for (const file of pageFiles) {
+        n++;
+        const name = path.relative(folder, file);
+        await progress?.(n - offset, name).catch(() => {});
+        try {
+          if (kindOf(file) === "image") {
+            const info = await videoInfo(file);
+            clips.push({ n, file: name, type: "image", size: `${info.width}x${info.height}` });
+            if (args.sheet !== false) {
+              const img = await grabFrames(file, info, 0, [0], width);
+              const first = img.get(0);
+              if (first) rows.push([{ image: first, label: `c${n}` }]);
+            }
+            continue;
+          }
+          const a = await cached("clip", file, { fps: 10 }, () => analyseVideo(file, { fps: 10 }));
+          clips.push({
+            n,
+            file: name,
+            type: "video",
+            dur: a.info.duration,
+            size: `${a.info.width}x${a.info.height}`,
+            fps: a.info.fps,
+            audio: a.info.hasAudio || undefined,
+            look: { luma: a.look.luma, sat: a.look.saturation, warmth: a.look.warmth, colors: a.look.palette.slice(0, 3).join(" ") },
+            shots: a.shots.filter((s) => !s.black).slice(0, 8).map((s) => [s.start, s.duration, s.camera, s.ease, s.activity]),
+          });
+          if (args.sheet !== false) {
+            const frames = spread(perClip).map((p) => Math.min(a.frames - 1, Math.floor(p * a.frames)));
+            const grabbed = await grabFrames(file, a.info, a.analysedFps, frames, width);
+            rows.push(frames.filter((f) => grabbed.has(f)).map((f, k) => ({ image: grabbed.get(f)!, label: k === 0 ? `c${n} ${(f / a.analysedFps).toFixed(1)}s` : `${(f / a.analysedFps).toFixed(1)}s` })));
+          }
+        } catch (error) {
+          clips.push({ n, file: name, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+
+      const content: CallToolResult["content"] = [];
+      if (rows.length) {
+        // One row per clip; cells share the first frame's height so the grid lines up.
+        const cellH = Math.max(...rows.flat().map((c) => c.image.height));
+        const columns = Math.max(...rows.map((r) => r.length));
+        const blank: Rgba = { width, height: cellH, data: new Uint8Array(width * cellH * 4) };
+        const cells: Array<{ image: Rgba; label: string }> = [];
+        for (const row of rows) {
+          for (let k = 0; k < columns; k++) cells.push(row[k] ?? { image: blank, label: "" });
+        }
+        content.push(jpegContent(await sheetJpeg(cells.map((c) => ({ image: c.image.height === cellH ? c.image : padTo(c.image, width, cellH), label: c.label })), columns)));
+      }
+      const audioInfo = [];
+      for (const f of audio.slice(0, 20)) {
+        try {
+          audioInfo.push({ file: path.relative(folder, f), dur: (await videoInfo(f)).duration });
+        } catch {
+          audioInfo.push({ file: path.relative(folder, f) });
+        }
+      }
+      content.push({
+        type: "text",
+        text: JSON.stringify(
+          compact({
+            status: "success",
+            folder,
+            total: visual.length,
+            showing: `${offset + 1}-${offset + pageFiles.length}`,
+            nextOffset: offset + limit < visual.length ? offset + limit : undefined,
+            shotColumns: ["start", "dur", "camera", "ease", "activity"],
+            clips,
+            audio: audioInfo,
+          }),
+        ),
+      });
+      return { content };
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+/** Fits an image into a width x height cell (top-left, black around it). */
+function padTo(image: Rgba, width: number, height: number): Rgba {
+  const scaled = image.width > width ? resizeToWidth(image, width) : image;
+  const data = new Uint8Array(width * height * 4);
+  for (let i = 3; i < data.length; i += 4) data[i] = 255;
+  for (let y = 0; y < Math.min(height, scaled.height); y++) {
+    for (let x = 0; x < Math.min(width, scaled.width); x++) {
+      const s = (y * scaled.width + x) * 4;
+      const d = (y * width + x) * 4;
+      data[d] = scaled.data[s];
+      data[d + 1] = scaled.data[s + 1];
+      data[d + 2] = scaled.data[s + 2];
+    }
+  }
+  return { width, height, data };
+}
+
+const editClip = z.object({
+  file: z.string().optional(),
+  itemId: z.number().int().optional(),
+  in: z.number().min(0).optional().describe("Source seconds"),
+  out: z.number().optional(),
+  duration: z.number().positive().optional().describe("Instead of out; stills default 3"),
+  at: z.number().optional().describe("Comp time; default right after the previous clip"),
+  speed: z.number().positive().optional().describe("1 = normal, 2 = double, 0.5 = slow motion"),
+  fit: z.enum(["fill", "fit", "none"]).optional(),
+  scale: z.number().optional().describe("% on top of fit"),
+  position: z.array(z.number()).optional(),
+  zoom: z.object({ from: z.number().optional(), to: z.number().optional(), ease: z.boolean().optional() }).optional().describe("Push-in/pull-out in % (100 -> 110)"),
+  transition: z
+    .object({ type: z.enum(["cut", "crossfade", "fadeBlack", "fadeWhite", "flash", "punch"]), duration: z.number().positive().optional() })
+    .optional()
+    .describe("Into this clip"),
+  effects: z.array(z.object({ name: z.string().optional(), matchName: z.string().optional(), settings: z.record(z.any()).optional() })).optional(),
+  muted: z.boolean().optional(),
+  name: z.string().optional(),
+});
+
+server.registerTool(
+  "build-edit",
+  {
+    description:
+      "Assemble a whole edit in one call and one undo step: new comp, clips with in/out, speed, fill/fit, push-ins, transitions (crossfade, fadeBlack, fadeWhite, flash, punch), " +
+      "per-clip effects, music with volume/fades, markers. Files are imported (reused if already in the project). Refine afterwards with the other tools.",
+    inputSchema: {
+      compName: z.string(),
+      width: z.number().int().min(4).max(30000).optional().describe("Default: first clip"),
+      height: z.number().int().min(4).max(30000).optional(),
+      frameRate: z.number().positive().optional(),
+      duration: z.number().positive().optional().describe("Default: end of the last clip"),
+      bgColor: rgb01.optional(),
+      clips: z.array(editClip).min(1).max(500),
+      music: z
+        .object({
+          file: z.string().optional(),
+          itemId: z.number().int().optional(),
+          start: z.number().min(0).optional().describe("Start this far into the song"),
+          volume: z.number().optional().describe("dB"),
+          fadeIn: z.number().min(0).optional(),
+          fadeOut: z.number().min(0).optional(),
+        })
+        .optional()
+        .describe("Clip audio is muted when music is given (muted:false keeps it)"),
+      markers: z.array(z.object({ time: z.number(), comment: z.string().optional() })).optional(),
+      open: z.boolean().optional(),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const fix = <T extends { file?: string }>(c: T): T => {
+        if (!c.file) return c;
+        const file = resolveUserPath(c.file);
+        if (!fs.existsSync(file)) throw new MediaError(`File not found: ${file}`);
+        return { ...c, file };
+      };
+      const payload = { ...args, clips: args.clips.map(fix), music: args.music ? fix(args.music) : undefined };
+      return await callBridge("buildEdit", payload, extra as ToolExtra, 600_000);
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+server.registerPrompt(
+  "recreate-style",
+  {
+    description: "Make a video in the style of a reference edit, using your own clips",
+    argsSchema: {
+      reference: z.string().describe("Path to the inspiration video"),
+      clipsFolder: z.string().describe("Folder with your clips"),
+      music: z.string().optional().describe("Music file (optional)"),
+    },
+  },
+  (a) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: [
+            `Recreate the style of the reference video ${a.reference} using my clips in ${a.clipsFolder}${a.music ? ` and the music ${a.music}` : ""}.`,
+            "1. analyze-video on the reference. Note pacing (shot lengths, by quarter), cuts on the beat, transitions, camera moves and their easing, look. Look at more sheet pages only if needed.",
+            "2. analyze-clips on the folder (page with offset if there are many). Pick shots that match each reference shot's camera move, energy and colour.",
+            `3. ${a.music ? "detect-beats on the music" : "If there is no music, ask whether to use the reference's audio or a track from the folder; detect-beats on it"}. Put cuts on beats/downbeats the way the reference does.`,
+            "4. Write the shot list (reference shot -> my clip, in/out, duration, transition) and build it with one build-edit call.",
+            "5. Match the look (colour, contrast, letterbox) with effects or an adjustment layer; add text/animation like the reference with the other tools.",
+            "6. preview a range of frames, compare with the reference sheet, and fix what differs.",
+          ].join("\n"),
+        },
+      },
+    ],
+  }),
 );
 
 // ---------------------------------------------------------------------------

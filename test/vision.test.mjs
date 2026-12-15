@@ -131,3 +131,76 @@ test("cues are built from word timings within the line budget", () => {
   const single = media.buildCues([{ start: 0, end: 1, text: "", words: words.slice(0, 4) }], { wordsPerCue: 1 });
   assert.equal(single.length, 4);
 });
+
+const video = await import(new URL("../build/video.js", import.meta.url));
+
+test("boundary detection finds cuts, fades through black and dissolves", () => {
+  const fps = 30;
+  const hist = (v) => {
+    const h = new Float32Array(48);
+    h[Math.min(15, Math.floor(v * 16))] = 1;
+    h[16 + Math.min(15, Math.floor(v * 16))] = 1;
+    h[32 + Math.min(15, Math.floor(v * 16))] = 1;
+    return h;
+  };
+  const mixHist = (a, b, t) => {
+    const ha = hist(a);
+    const hb = hist(b);
+    return ha.map((x, i) => x * (1 - t) + hb[i] * t);
+  };
+  const hists = [];
+  const luma = [];
+  // 0-59 grey 0.3, cut at 60 to 0.8, 60-119; fade out 120-124, black 125-129, fade in 130-134 to 0.5 until 179;
+  // dissolve 180-195 to 0.1 until 240.
+  for (let i = 0; i < 240; i++) {
+    let h;
+    let l;
+    if (i < 60) [h, l] = [hist(0.3), 0.3];
+    else if (i < 120) [h, l] = [hist(0.8), 0.8];
+    else if (i < 125) [h, l] = [hist(0.8 * (1 - (i - 119) / 6)), 0.8 * (1 - (i - 119) / 6)];
+    else if (i < 130) [h, l] = [hist(0), 0];
+    else if (i < 135) [h, l] = [hist(0.5 * ((i - 129) / 5)), 0.5 * ((i - 129) / 5)];
+    else if (i < 180) [h, l] = [hist(0.5), 0.5];
+    else if (i < 196) [h, l] = [mixHist(0.5, 0.1, (i - 179) / 16), 0.5 - 0.4 * ((i - 179) / 16)];
+    else [h, l] = [hist(0.1), 0.1];
+    hists.push(h);
+    luma.push(l);
+  }
+  const hd = hists.map((h, i) => (i ? video.histDistance(hists[i - 1], h) : 0));
+  const pd = luma.map((l, i) => (i ? Math.abs(l - luma[i - 1]) * 0.3 : 0));
+  const found = video.detectBoundaries(hd, pd, luma, hists, fps);
+  const types = found.map((b) => `${b.type}@${b.frame}`);
+  assert.ok(found.some((b) => b.type === "cut" && b.frame === 60), types.join(" "));
+  assert.ok(found.some((b) => b.type === "fade" && b.frame === 130), types.join(" "));
+  assert.ok(found.some((b) => b.type === "dissolve" && b.frame > 180 && b.frame < 196), types.join(" "));
+  assert.equal(found.length, 3, types.join(" "));
+});
+
+test("global motion measures a shift and ignores a still frame", () => {
+  const w = 96;
+  const h = 54;
+  const texture = (x, y) => 0.5 + 0.25 * Math.sin(x * 0.7) * Math.cos(y * 0.45) + 0.2 * Math.sin((x + 2 * y) * 0.21);
+  const a = new Float32Array(w * h);
+  const b = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      a[y * w + x] = texture(x, y);
+      b[y * w + x] = texture(x - 3, y + 2);
+    }
+  }
+  const m = video.globalMotion(a, b, w, h);
+  assert.ok(Math.abs(m.dx - 3) < 0.3 && Math.abs(m.dy + 2) < 0.3, JSON.stringify(m));
+  const still = video.globalMotion(a, a, w, h);
+  assert.deepEqual([still.dx, still.dy], [0, 0]);
+});
+
+test("ease labels and palette", () => {
+  assert.equal(video.easeLabel([0.01, 0.01, 0.02]), "none");
+  assert.equal(video.easeLabel([0.1, 0.3, 0.1]), "ease in-out");
+  assert.equal(video.easeLabel([0.05, 0.1, 0.2]), "accelerating");
+  assert.equal(video.easeLabel([0.3, 0.2, 0.1]), "decelerating");
+  assert.equal(video.easeLabel([0.2, 0.2, 0.21]), "constant");
+  const px = new Uint8Array(300);
+  for (let i = 0; i < 100; i++) px.set(i < 70 ? [250, 0, 0] : [0, 0, 250], i * 3);
+  assert.deepEqual(video.palette(px, 2), ["#fa0000", "#0000fa"]);
+});

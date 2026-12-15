@@ -200,7 +200,7 @@ export function resizeToWidth(image: Rgba, targetWidth: number): Rgba {
   return { width, height, data: out };
 }
 
-// 3x5 digits, '-' and '.', for labels.
+// 3x5 glyphs for labels: digits and a few symbols.
 const GLYPHS: Record<string, string[]> = {
   "0": ["111", "101", "101", "101", "111"],
   "1": ["010", "110", "010", "010", "111"],
@@ -215,6 +215,11 @@ const GLYPHS: Record<string, string[]> = {
   "-": ["000", "000", "111", "000", "000"],
   ".": ["000", "000", "000", "000", "010"],
   s: ["000", "011", "110", "011", "110"],
+  c: ["000", "011", "100", "100", "011"],
+  x: ["000", "101", "010", "010", "101"],
+  "#": ["101", "111", "101", "111", "101"],
+  ":": ["000", "010", "000", "010", "000"],
+  "/": ["001", "001", "010", "100", "100"],
 };
 
 function blend(image: Rgba, x: number, y: number, color: [number, number, number], alpha: number): void {

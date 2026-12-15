@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -107,6 +108,7 @@ before(async () => {
       case "drawShapes":
       case "addCaptions":
       case "addTimedMarkers":
+      case "buildEdit":
         return { status: "success", echo: args };
       case "getMediaSource":
         return { status: "success", filePath: path.join(bridgeDir, "clip.mp4"), comp: { id: 7, name: "Main" }, layer: { id: 3, name: "clip.mp4", startTime: 2, stretch: 100 } };
@@ -146,7 +148,7 @@ after(async () => {
 test("lists the consolidated tool set", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "preview", "screenshot", "set-comp-settings", "setup-3d", "expression", "draw", "roto-mask", "track", "get-subtitles", "detect-beats", "import-footage", "add-to-render-queue", "check-bridge"]) {
+  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "preview", "screenshot", "set-comp-settings", "setup-3d", "expression", "draw", "roto-mask", "track", "get-subtitles", "detect-beats", "analyze-video", "analyze-clips", "build-edit", "import-footage", "add-to-render-queue", "check-bridge"]) {
     assert.ok(names.includes(expected), `missing ${expected}`);
   }
   for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation", "render-frame-preview", "get-layers", "run-script", "create-text-layer", "setLayerKeyframe"]) {
@@ -343,6 +345,38 @@ test("get-subtitles needs a file or a layer", async () => {
   const missing = await client.callTool({ name: "detect-beats", arguments: { filePath: path.join(bridgeDir, "nope.wav") } });
   assert.equal(missing.isError, true);
   assert.match(parse(missing).message, /not found/);
+});
+
+test("build-edit resolves paths and rejects missing files before reaching AE", async () => {
+  const clip = path.join(bridgeDir, "a.mp4");
+  fs.writeFileSync(clip, "x");
+  const ok = await client.callTool({ name: "build-edit", arguments: { compName: "Edit", clips: [{ file: clip, in: 1, out: 2.5, transition: { type: "crossfade" } }], music: { file: clip, volume: -6 } } });
+  assert.ok(!ok.isError, JSON.stringify(ok));
+  const echo = parse(ok).echo;
+  assert.equal(echo.clips[0].file, clip);
+  assert.equal(echo.music.volume, -6);
+  const bad = await client.callTool({ name: "build-edit", arguments: { compName: "Edit", clips: [{ file: path.join(bridgeDir, "missing.mp4") }] } });
+  assert.equal(bad.isError, true);
+});
+
+const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
+
+test("analyze-video finds the cut in a generated video and returns one sheet", { skip: !hasFfmpeg && "ffmpeg not installed" }, async () => {
+  const file = path.join(bridgeDir, "two-shots.mp4");
+  const made = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x90:r=25:d=1", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=25:d=1", "-filter_complex", "[0:v][1:v]concat=n=2:v=1", "-pix_fmt", "yuv420p", file]);
+  assert.equal(made.status, 0, String(made.stderr));
+  const result = await client.callTool({ name: "analyze-video", arguments: { filePath: file, beats: false } });
+  assert.ok(!result.isError, JSON.stringify(result));
+  const images = result.content.filter((c) => c.type === "image");
+  assert.equal(images.length, 1);
+  assert.equal(images[0].mimeType, "image/jpeg");
+  const data = parse(result);
+  assert.equal(data.shots.length, 2);
+  assert.ok(Math.abs(data.shots[1][1] - 1) < 0.05, JSON.stringify(data.shots));
+  assert.equal(data.shots[1][3], "cut");
+  const clips = await client.callTool({ name: "analyze-clips", arguments: { folderPath: bridgeDir } });
+  assert.ok(!clips.isError, JSON.stringify(clips));
+  assert.ok(parse(clips).clips.some((c) => c.file === "two-shots.mp4" && c.dur > 1.9));
 });
 
 test("analyze-audio-waveform reports a missing file as an error", async () => {

@@ -6133,6 +6133,258 @@ function addCaptions(args) {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Build a whole edit in one call
+// ---------------------------------------------------------------------------
+
+function editItem(spec, folder) {
+    if (hasValue(spec.itemId)) {
+        var byId = app.project.itemByID(Number(spec.itemId));
+        if (!byId) {
+            throw new Error("Project item " + spec.itemId + " not found.");
+        }
+        return byId;
+    }
+    if (!spec.file) {
+        throw new Error("Each clip needs file or itemId.");
+    }
+    var file = new File(spec.file);
+    if (!file.exists) {
+        throw new Error("File not found: " + spec.file);
+    }
+    var imported = importOneFile(file, {});
+    if (!imported.reused && folder) {
+        imported.item.parentFolder = folder;
+    }
+    return imported.item;
+}
+
+function isStillItem(item) {
+    try {
+        return item instanceof FootageItem && item.mainSource.isStill;
+    } catch (e) {
+        return false;
+    }
+}
+
+function keyOpacity(layer, times, values) {
+    var prop = layer.property("ADBE Transform Group").property("ADBE Opacity");
+    for (var i = 0; i < times.length; i++) {
+        prop.setValueAtTime(times[i], values[i]);
+    }
+}
+
+function addFlashSolid(comp, color, name, times, values) {
+    var solid = comp.layers.addSolid(color, name, comp.width, comp.height, 1, comp.duration);
+    solid.inPoint = Math.max(0, times[0]);
+    solid.outPoint = Math.min(comp.duration, times[times.length - 1] + comp.frameDuration);
+    keyOpacity(solid, times, values);
+    return solid;
+}
+
+function buildEdit(args) {
+    var clips = args.clips || [];
+    if (clips.length === 0) {
+        throw new Error("clips is empty.");
+    }
+    var name = args.compName || "Edit";
+    var folder = null;
+    if (args.mediaFolder !== false) {
+        folder = app.project.items.addFolder(name + " media");
+    }
+    var items = [];
+    var i;
+    for (i = 0; i < clips.length; i++) {
+        items.push(editItem(clips[i], folder));
+    }
+
+    // Placement: each clip follows the previous one; a crossfade overlaps them.
+    var first = items[0];
+    var fps = hasValue(args.frameRate) ? Number(args.frameRate) : (first.frameRate > 0 ? first.frameRate : 30);
+    var width = hasValue(args.width) ? Number(args.width) : (first.width > 0 ? first.width : 1920);
+    var height = hasValue(args.height) ? Number(args.height) : (first.height > 0 ? first.height : 1080);
+    var plan = [];
+    var t = 0;
+    for (i = 0; i < clips.length; i++) {
+        var c = clips[i];
+        var still = isStillItem(items[i]) || !(items[i].duration > 0);
+        var speed = hasValue(c.speed) ? Number(c.speed) : 1;
+        if (speed <= 0) {
+            throw new Error("Clip " + (i + 1) + ": speed must be above 0.");
+        }
+        var srcIn = hasValue(c["in"]) ? Number(c["in"]) : 0;
+        var len;
+        if (still) {
+            len = hasValue(c.duration) ? Number(c.duration) : 3;
+        } else if (hasValue(c.out)) {
+            len = (Number(c.out) - srcIn) / speed;
+        } else if (hasValue(c.duration)) {
+            len = Number(c.duration);
+        } else {
+            len = (items[i].duration - srcIn) / speed;
+        }
+        if (len <= 0) {
+            throw new Error("Clip " + (i + 1) + " has no length (check in/out).");
+        }
+        var tr = c.transition || {};
+        var trType = tr.type || "cut";
+        var trDur = hasValue(tr.duration) ? Number(tr.duration) : (trType === "flash" ? 0.15 : 0.5);
+        var overlap = (i > 0 && trType === "crossfade") ? trDur : 0;
+        var at = hasValue(c.at) ? Number(c.at) : t - overlap;
+        plan.push({ at: at, len: len, srcIn: srcIn, speed: speed, still: still, trType: trType, trDur: trDur });
+        t = Math.max(t, at + len);
+    }
+    var duration = hasValue(args.duration) ? Number(args.duration) : t;
+
+    var comp = app.project.items.addComp(name, width, height, 1, Math.max(duration, 1 / fps), fps);
+    if (args.bgColor) {
+        comp.bgColor = args.bgColor;
+    }
+    if (folder) {
+        comp.parentFolder = folder.parentFolder;
+    }
+    var layers = [];
+    var hasMusic = !!(args.music && (args.music.file || hasValue(args.music.itemId)));
+
+    for (i = 0; i < clips.length; i++) {
+        var spec = clips[i];
+        var p = plan[i];
+        var item = items[i];
+        var layer = comp.layers.add(item);
+        if (spec.name) {
+            layer.name = spec.name;
+        }
+        if (p.still) {
+            layer.startTime = p.at;
+            layer.inPoint = p.at;
+            layer.outPoint = p.at + p.len;
+        } else {
+            layer.stretch = 100 / p.speed;
+            layer.startTime = p.at - p.srcIn / p.speed;
+            layer.inPoint = p.at;
+            layer.outPoint = p.at + p.len;
+        }
+        if ((hasMusic && spec.muted !== false) || spec.muted === true) {
+            try { if (layer.hasAudio) { layer.audioEnabled = false; } } catch (eA) {}
+        }
+
+        // Size: fill (cover), fit (contain) or none; then an optional push-in/pull-out.
+        var transform = layer.property("ADBE Transform Group");
+        var scaleProp = transform.property("ADBE Scale");
+        var base = 100;
+        var fit = spec.fit || "fill";
+        if (fit !== "none" && item.width > 0 && item.height > 0) {
+            var iw = item.width * (item.pixelAspect || 1);
+            var sx = comp.width / iw;
+            var sy = comp.height / item.height;
+            base = (fit === "fit" ? Math.min(sx, sy) : Math.max(sx, sy)) * 100;
+        }
+        if (hasValue(spec.scale)) {
+            base = base * Number(spec.scale) / 100;
+        }
+        scaleProp.setValue([base, base, base]);
+        if (spec.position) {
+            transform.property("ADBE Position").setValue(spec.position);
+        }
+        if (spec.zoom) {
+            var zFrom = base * (hasValue(spec.zoom.from) ? Number(spec.zoom.from) : 100) / 100;
+            var zTo = base * (hasValue(spec.zoom.to) ? Number(spec.zoom.to) : 110) / 100;
+            scaleProp.setValueAtTime(p.at, [zFrom, zFrom, zFrom]);
+            scaleProp.setValueAtTime(p.at + p.len, [zTo, zTo, zTo]);
+            if (spec.zoom.ease) {
+                easeAllKeys(scaleProp);
+            }
+        }
+
+        // Transition into this clip.
+        if (i > 0 && p.trType !== "cut") {
+            var d = p.trDur;
+            var prev = layers[i - 1];
+            if (p.trType === "crossfade") {
+                keyOpacity(layer, [p.at, p.at + d], [0, 100]);
+            } else if (p.trType === "fadeBlack") {
+                keyOpacity(prev.layer, [p.at - d / 2, p.at], [100, 0]);
+                keyOpacity(layer, [p.at, p.at + d / 2], [0, 100]);
+            } else if (p.trType === "fadeWhite") {
+                addFlashSolid(comp, [1, 1, 1], "Fade " + (i + 1), [p.at - d / 2, p.at, p.at + d / 2], [0, 100, 0]);
+            } else if (p.trType === "flash") {
+                addFlashSolid(comp, [1, 1, 1], "Flash " + (i + 1), [p.at, p.at + d], [90, 0]);
+            } else if (p.trType === "punch") {
+                var big = base * 1.25;
+                var cur = scaleProp.numKeys > 0 ? scaleProp.valueAtTime(p.at + d, false) : [base, base, base];
+                scaleProp.setValueAtTime(p.at, [big, big, big]);
+                scaleProp.setValueAtTime(p.at + d, cur);
+                easeAllKeys(scaleProp);
+            } else {
+                throw new Error("Clip " + (i + 1) + ": unknown transition '" + p.trType + "' (cut, crossfade, fadeBlack, fadeWhite, flash, punch).");
+            }
+        }
+
+        var effects = spec.effects || [];
+        for (var e = 0; e < effects.length; e++) {
+            var fxSpec = effects[e];
+            var fx = layer.property("ADBE Effect Parade").addProperty(fxSpec.matchName || fxSpec.name);
+            if (!fx) {
+                throw new Error("Effect not found: " + (fxSpec.matchName || fxSpec.name));
+            }
+            var settings = fxSpec.settings || {};
+            for (var key in settings) {
+                if (settings.hasOwnProperty(key)) {
+                    var fxProp = fx.property(key);
+                    if (!fxProp) {
+                        throw new Error("Effect '" + fx.name + "' has no property '" + key + "'.");
+                    }
+                    fxProp.setValue(settings[key]);
+                }
+            }
+        }
+        layers.push({ layer: layer, at: p.at, end: p.at + p.len });
+    }
+
+    var musicLayer = null;
+    if (hasMusic) {
+        var m = args.music;
+        var musicItem = editItem(m, folder);
+        musicLayer = comp.layers.add(musicItem);
+        musicLayer.moveToEnd();
+        musicLayer.startTime = -(hasValue(m.start) ? Number(m.start) : 0);
+        musicLayer.inPoint = 0;
+        musicLayer.outPoint = comp.duration;
+        var levels = musicLayer.property("ADBE Audio Group").property("ADBE Audio Levels");
+        var db = hasValue(m.volume) ? Number(m.volume) : 0;
+        levels.setValue([db, db]);
+        if (hasValue(m.fadeIn) && m.fadeIn > 0) {
+            levels.setValueAtTime(0, [-48, -48]);
+            levels.setValueAtTime(Number(m.fadeIn), [db, db]);
+        }
+        if (hasValue(m.fadeOut) && m.fadeOut > 0) {
+            levels.setValueAtTime(comp.duration - Number(m.fadeOut), [db, db]);
+            levels.setValueAtTime(comp.duration, [-48, -48]);
+        }
+    }
+
+    var markers = args.markers || [];
+    for (i = 0; i < markers.length; i++) {
+        comp.markerProperty.setValueAtTime(Number(markers[i].time), new MarkerValue(markers[i].comment || ""));
+    }
+    if (args.open !== false) {
+        comp.openInViewer();
+    }
+    var placed = [];
+    for (i = 0; i < layers.length; i++) {
+        placed.push({ id: layers[i].layer.id, name: layers[i].layer.name, at: layers[i].at, end: layers[i].end });
+    }
+    if (folder && folder.numItems === 0) {
+        folder.remove();
+    }
+    return {
+        status: "success",
+        composition: { id: comp.id, name: comp.name, width: comp.width, height: comp.height, frameRate: comp.frameRate, duration: comp.duration },
+        clips: placed,
+        music: musicLayer ? layerSummary(musicLayer) : undefined
+    };
+}
+
 var COMMANDS = {
     ping: ping,
     getProjectInfo: getProjectInfo,
@@ -6206,7 +6458,8 @@ var COMMANDS = {
     testExpression: testExpression,
     getMediaSource: getMediaSource,
     addTimedMarkers: addTimedMarkers,
-    addCaptions: addCaptions
+    addCaptions: addCaptions,
+    buildEdit: buildEdit
 };
 
 // Commands that manage their own undo steps (they must not run inside another undo group).

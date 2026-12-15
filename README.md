@@ -23,6 +23,7 @@ Control Adobe After Effects from an AI assistant through MCP. A small bridge pan
 - **Reliable.** Each tool waits for its own result; no polling for results, no mixed-up replies.
 - **Reusable motion.** Copy animation between layers or save it to a library and apply it later.
 - **Subtitles and beats.** Gets subtitles from sidecar files or embedded tracks, or transcribes speech locally with word timings (faster-whisper, on the GPU if there is one), and adds them as captions or markers. Finds tempo, beats and downbeats in music (librosa) for cutting on the beat.
+- **Make it like this.** Studies a reference edit locally (cuts, dissolves, fades, shot lengths, camera moves and their easing, look, cuts on the beat) and surveys your clips folder, sending the assistant numbers and one contact sheet instead of hundreds of frames. Then builds the whole edit in one call.
 - **Audio-aware.** Analyze WAV files and turn peaks into markers.
 
 ## Requirements
@@ -238,6 +239,18 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 | `get-subtitles` | Subtitles for a file or footage layer: a sidecar `.srt`/`.vtt`, else an embedded text track, else local speech-to-text (any language, optional translation to English, word-by-word cues possible). Writes an `.srt` next to the media and can add a styled caption layer or markers at the right comp times |
 | `detect-beats` | Tempo, beats, downbeats, onsets with strength and loudness per second; can add beat, downbeat or onset markers to the layer or comp |
 
+### Inspiration: recreate an edit with your clips
+
+| Tool | What it does |
+|---|---|
+| `analyze-video` | Studies a reference video on your machine: every cut, dissolve, fade through black and flash; shot lengths and pacing over time; camera move per shot (static, pan, tilt, zoom, handheld) with its easing and speed per third; brightness, saturation, warmth, palette, shadows/midtones/highlights, letterbox; music tempo and how many cuts land on the beat. Returns a few hundred tokens of numbers plus one JPEG contact sheet with several frames per shot (start, middle, end), in pages for long videos. Cached |
+| `analyze-clips` | Surveys a folder of your media: per clip length, size, audio, shots inside, camera motion and look; stills and music listed. One contact sheet with a few frames per clip. Paged and cached |
+| `build-edit` | Builds the edit in one call and one undo step: new comp, clips with in/out, speed, fill/fit, push-ins, transitions (crossfade, fade through black or white, flash, punch-in), per-clip effects, music with volume and fades, markers |
+
+The `recreate-style` prompt runs the whole workflow: analyse the reference, survey your clips, match shots, cut on the beat, `build-edit`, then compare with `preview`.
+
+Why this is cheap: frames are analysed locally by ffmpeg and the server, not by the model. A 3-minute reference costs roughly one image (about 1,000 tokens) plus a short table, instead of thousands of frames.
+
 ### Markers and audio
 
 | Tool | What it does |
@@ -275,6 +288,8 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 
 **Cut to music:** `detect-beats` on the music layer with `apply: { mode: "markers", which: "downbeats" }` → use the times to trim, split or keyframe layers.
 
+**Make a video like a reference:** use the `recreate-style` prompt, or ask: "Make a video like D:/ref/inspo.mp4 with my clips in D:/footage/trip". The assistant runs `analyze-video`, `analyze-clips` and `detect-beats`, plans the shot list, calls `build-edit`, then refines the look and checks it with `preview`.
+
 **Reuse motion:** `save-animation` from a finished layer, then `apply-animation` to other layers with `timeOffset` to stagger them.
 
 ## Configuration
@@ -303,6 +318,7 @@ Environment variables for the MCP server:
 - `src/image.ts` - PNG decode/encode, resizing, grids, markers and contact sheets (no native dependencies)
 - `src/tracker.ts` - point tracker (normalized cross-correlation with sub-pixel refinement)
 - `src/expressions.ts` - expression presets
+- `src/video.ts` - edit analysis: cut/dissolve/fade detection, camera motion, look, contact sheets
 - `src/media.ts` - subtitles (SRT/VTT, ffprobe/ffmpeg) and the Python helper runner
 - `src/scripts/media_tools.py` - speech-to-text (faster-whisper) and beat detection (librosa)
 - `setup-media.js` - sets up the Python environment for those

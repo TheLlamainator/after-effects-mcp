@@ -146,7 +146,7 @@ export function buildCues(segments: Segment[], opts: CueOptions = {}): Cue[] {
 // ffmpeg / ffprobe
 // ---------------------------------------------------------------------------
 
-function run(cmd: string, args: string[], timeoutMs = 600_000): Promise<string> {
+export function run(cmd: string, args: string[], timeoutMs = 600_000): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, windowsHide: true }, (error, stdout, stderr) => {
       if (error) {
@@ -159,11 +159,11 @@ function run(cmd: string, args: string[], timeoutMs = 600_000): Promise<string> 
   });
 }
 
-function ffmpegPath(): string {
+export function ffmpegPath(): string {
   return process.env.AE_MCP_FFMPEG || "ffmpeg";
 }
 
-function ffprobePath(): string {
+export function ffprobePath(): string {
   const ff = process.env.AE_MCP_FFMPEG;
   if (ff) {
     const probe = path.join(path.dirname(ff), path.basename(ff).replace(/ffmpeg/i, "ffprobe"));
