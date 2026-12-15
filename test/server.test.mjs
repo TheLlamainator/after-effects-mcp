@@ -73,6 +73,9 @@ before(async () => {
       case "getLayerInfo":
       case "setProperty":
       case "applyAnimation":
+      case "importFootage":
+      case "newProject":
+      case "saveProject":
       case "batch":
         return { status: "success", echo: args };
       case "deleteLayer":
@@ -105,7 +108,7 @@ after(async () => {
 test("lists the consolidated tool set", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  for (const expected of ["describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "render-frame-preview", "get-layers", "import-footage", "add-to-render-queue", "check-bridge"]) {
+  for (const expected of ["new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "render-frame-preview", "get-layers", "import-footage", "add-to-render-queue", "check-bridge"]) {
     assert.ok(names.includes(expected), `missing ${expected}`);
   }
   for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation"]) {
@@ -172,6 +175,39 @@ test("save, list and apply an animation through the library", async () => {
   assert.equal(echo.animation.properties[0].name, "Position");
   const missing = await client.callTool({ name: "apply-animation", arguments: { name: "nope", useSelection: true } });
   assert.equal(missing.isError, true);
+});
+
+test("import-footage resolves home paths and rejects missing files before reaching AE", async () => {
+  const home = os.homedir();
+  const name = `ae-mcp-test-${process.pid}.txt`;
+  fs.writeFileSync(path.join(home, name), "x");
+  try {
+    const ok = await client.callTool({ name: "import-footage", arguments: { filePath: `~/${name}`, projectFolder: "Footage/Test" } });
+    const echo = parse(ok).echo;
+    assert.equal(echo.filePath, path.join(home, name));
+    assert.equal(echo.projectFolder, "Footage/Test");
+    const before = bridge.commands.length;
+    const missing = await client.callTool({ name: "import-footage", arguments: { filePath: "~/definitely-not-here-12345.mov" } });
+    assert.equal(missing.isError, true);
+    assert.match(parse(missing).message, /Not found/);
+    assert.equal(bridge.commands.length, before, "nothing was sent to After Effects");
+    const partial = await client.callTool({ name: "import-footage", arguments: { filePaths: [`~/${name}`, "~/nope-12345.mov"] } });
+    assert.equal(parse(partial).echo.filePaths.length, 2, "a partly valid list is passed on");
+  } finally {
+    fs.rmSync(path.join(home, name), { force: true });
+  }
+});
+
+test("new-project and save-project pass resolved paths", async () => {
+  const created = parse(await client.callTool({ name: "new-project", arguments: { unsavedChanges: "discard", savePath: "~/AE/new thing" } }));
+  assert.equal(created.echo.savePath, path.join(os.homedir(), "AE", "new thing"));
+  assert.equal(created.echo.unsavedChanges, "discard");
+  const saved = parse(await client.callTool({ name: "save-project", arguments: { filePath: "%USERPROFILE%/x.aep" } }));
+  if (process.platform === "win32") {
+    assert.equal(saved.echo.filePath, path.join(process.env.USERPROFILE, "x.aep"));
+  }
+  const open = await client.callTool({ name: "open-project", arguments: { filePath: "~/missing-project-12345.aep" } });
+  assert.equal(open.isError, true);
 });
 
 test("bridge errors are reported with isError", async () => {

@@ -166,9 +166,10 @@ Start with `describe-comp` to get an overview, or `get-selection` when you mean 
 
 | Tool | What it does |
 |---|---|
+| `new-project`, `open-project`, `close-project` | Start, open or close projects; unsaved work is only saved or discarded when you say so |
+| `save-project` | Save in place, to any path (folders created, `.aep` added, no silent overwrite), or via a Save dialog |
 | `create-composition` | New composition |
-| `import-footage` | Import files, optionally into a composition |
-| `save-project` | Save, or save as |
+| `import-footage` | Import files, lists, whole folders or dialog picks from any path, as footage, sequences or layered comps, into project folders and compositions |
 | `add-to-render-queue` | Queue a composition with templates and output path; optionally render |
 | `create-text-layer`, `create-shape-layer`, `create-solid-layer`, `create-adjustment-layer` | New layers |
 | `set-layer-properties` | Common layer settings in one call |
@@ -210,6 +211,8 @@ Start with `describe-comp` to get an overview, or `get-selection` when you mean 
 | `run-bridge-test` | End-to-end test that applies two effects |
 
 ## Example workflows
+
+**Start from scratch:** `new-project` with `savePath: "D:/Work/Promo/promo.aep"` → `import-footage` with `folderPath: "D:/Work/Promo/footage"`, `projectFolder: "Footage"` → `create-composition` → `import-footage` again with `addToComp` and `sequenceInComp` to lay clips end to end.
 
 **Audio to markers:** `get-audio-info` → `analyze-audio-waveform` with the `sourceFilePath` → `add-markers-bulk` with the returned `peakTimes`.
 

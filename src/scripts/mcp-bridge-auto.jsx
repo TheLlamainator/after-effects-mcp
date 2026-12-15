@@ -2367,44 +2367,6 @@ function renderFramePreview(args) {
     });
 }
 
-function importFootage(args) {
-    if (!hasValue(args.filePath)) {
-        throw new Error("filePath is required.");
-    }
-    var file = new File(args.filePath);
-    if (!file.exists) {
-        throw new Error("File not found: " + args.filePath);
-    }
-
-    var options = new ImportOptions(file);
-    if (args.sequence) {
-        options.sequence = true;
-    }
-    var item = app.project.importFile(options);
-    if (hasValue(args.itemName)) {
-        item.name = args.itemName;
-    }
-
-    var result = {
-        status: "success",
-        item: { index: null, id: item.id, name: item.name, type: itemTypeName(item) }
-    };
-    for (var i = 1; i <= app.project.numItems; i++) {
-        if (app.project.item(i) === item) { result.item.index = i; break; }
-    }
-
-    if (args.addToComp) {
-        var comp = resolveComp(args);
-        var layer = comp.layers.add(item);
-        if (hasValue(args.startTime)) {
-            layer.startTime = Number(args.startTime);
-        }
-        result.composition = compSummary(comp);
-        result.layer = layerSummary(layer);
-    }
-
-    return JSON.stringify(result);
-}
 
 function duplicateLayer(args) {
     var resolved = resolveCompAndLayer(args);
@@ -2525,20 +2487,6 @@ function precomposeLayers(args) {
     });
 }
 
-function saveProject(args) {
-    if (hasValue(args.filePath)) {
-        var target = new File(args.filePath);
-        app.project.save(target);
-    } else if (app.project.file) {
-        app.project.save();
-    } else {
-        throw new Error("The project has never been saved. Provide filePath (an .aep path).");
-    }
-    return JSON.stringify({
-        status: "success",
-        path: app.project.file ? app.project.file.fsName : null
-    });
-}
 
 function addToRenderQueue(args) {
     var comp = resolveComp(args);
@@ -4217,6 +4165,359 @@ function copyAnimation(args) {
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// Importing, and new / open / close / save projects
+// ---------------------------------------------------------------------------
+
+var IMPORT_AS = { footage: "FOOTAGE", comp: "COMP", compCroppedLayers: "COMP_CROPPED_LAYERS", project: "PROJECT" };
+
+// Find or create a project-panel folder from a path like "Footage/Shots".
+function findOrCreateProjectFolder(folderPath) {
+    var parts = String(folderPath).split("/");
+    var parent = app.project.rootFolder;
+    for (var p = 0; p < parts.length; p++) {
+        var name = parts[p];
+        if (name === "") {
+            continue;
+        }
+        var found = null;
+        for (var i = 1; i <= parent.numItems; i++) {
+            var candidate = parent.item(i);
+            if (candidate instanceof FolderItem && candidate.name === name) {
+                found = candidate;
+                break;
+            }
+        }
+        if (!found) {
+            found = app.project.items.addFolder(name);
+            found.parentFolder = parent;
+        }
+        parent = found;
+    }
+    return parent;
+}
+
+function findItemForFile(file) {
+    var target = file.fsName.toLowerCase();
+    for (var i = 1; i <= app.project.numItems; i++) {
+        var item = app.project.item(i);
+        try {
+            if (item instanceof FootageItem && item.file && item.file.fsName.toLowerCase() === target) {
+                return item;
+            }
+        } catch (e) {}
+    }
+    return null;
+}
+
+function describeImportedItem(item) {
+    var info = { id: item.id, name: item.name, type: itemTypeName(item) };
+    try { info.folder = item.parentFolder === app.project.rootFolder ? null : item.parentFolder.name; } catch (e) {}
+    try {
+        if (item.file) { info.file = item.file.fsName; }
+    } catch (e2) {}
+    try {
+        if (item instanceof AVItem) {
+            info.width = item.width;
+            info.height = item.height;
+            info.duration = item.duration;
+            info.frameRate = item.frameRate;
+            info.hasVideo = item.hasVideo;
+            info.hasAudio = item.hasAudio;
+        }
+    } catch (e3) {}
+    try {
+        if (item instanceof FootageItem && item.mainSource instanceof FileSource) {
+            info.isStill = item.mainSource.isStill;
+        }
+    } catch (e4) {}
+    return info;
+}
+
+function chooseFilesWithDialog(multi) {
+    var picked = File.openDialog("Choose files to import into After Effects", undefined, multi);
+    if (!picked) {
+        return [];
+    }
+    return (picked instanceof Array) ? picked : [picked];
+}
+
+function collectFolderFiles(folder, recursive, extensions, out) {
+    var entries = folder.getFiles();
+    for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        if (entry instanceof Folder) {
+            if (recursive) {
+                collectFolderFiles(entry, recursive, extensions, out);
+            }
+            continue;
+        }
+        var name = entry.name;
+        if (name.charAt(0) === ".") {
+            continue;
+        }
+        if (extensions) {
+            var dot = name.lastIndexOf(".");
+            var ext = dot >= 0 ? name.substring(dot + 1).toLowerCase() : "";
+            if (!extensions[ext]) {
+                continue;
+            }
+        }
+        out.push(entry);
+    }
+    return out;
+}
+
+function importOneFile(file, args) {
+    if (args.skipDuplicates !== false) {
+        var existing = findItemForFile(file);
+        if (existing) {
+            return { item: existing, reused: true };
+        }
+    }
+    var options = new ImportOptions(file);
+    if (args.sequence) {
+        options.sequence = true;
+        if (args.forceAlphabetical) {
+            options.forceAlphabetical = true;
+        }
+    }
+    if (hasValue(args.importAs)) {
+        var typeName = IMPORT_AS[args.importAs];
+        if (!typeName || !options.canImportAs(ImportAsType[typeName])) {
+            throw new Error("'" + file.name + "' cannot be imported as " + args.importAs + ".");
+        }
+        options.importAs = ImportAsType[typeName];
+    }
+    var item = app.project.importFile(options);
+    return { item: item, reused: false };
+}
+
+function importFootage(args) {
+    var files = [];
+    var i;
+    if (args.useDialog) {
+        files = chooseFilesWithDialog(!args.sequence);
+        if (files.length === 0) {
+            return { status: "error", message: "No files were chosen in the dialog." };
+        }
+    }
+    if (hasValue(args.filePath)) {
+        files.push(new File(args.filePath));
+    }
+    if (args.filePaths instanceof Array) {
+        for (i = 0; i < args.filePaths.length; i++) {
+            files.push(new File(args.filePaths[i]));
+        }
+    }
+    if (hasValue(args.folderPath)) {
+        var folder = new Folder(args.folderPath);
+        if (!folder.exists) {
+            throw new Error("Folder not found: " + args.folderPath);
+        }
+        var extensions = null;
+        if (args.extensions instanceof Array && args.extensions.length > 0) {
+            extensions = {};
+            for (i = 0; i < args.extensions.length; i++) {
+                extensions[String(args.extensions[i]).replace(/^\./, "").toLowerCase()] = true;
+            }
+        }
+        var found = collectFolderFiles(folder, !!args.recursive, extensions, []);
+        found.sort(function (a, b) { return a.fsName < b.fsName ? -1 : (a.fsName > b.fsName ? 1 : 0); });
+        if (args.sequence) {
+            // A folder imported as a sequence: give After Effects the first frame.
+            if (found.length > 0) { files.push(found[0]); }
+        } else {
+            for (i = 0; i < found.length; i++) { files.push(found[i]); }
+        }
+    }
+    if (files.length === 0) {
+        throw new Error("Nothing to import: give filePath, filePaths, folderPath or useDialog: true.");
+    }
+
+    var targetFolder = hasValue(args.projectFolder) ? findOrCreateProjectFolder(args.projectFolder) : null;
+    var comp = args.addToComp ? resolveComp(args) : null;
+    var imported = [];
+    var failed = [];
+    var layers = [];
+    var startTime = hasValue(args.startTime) ? Number(args.startTime) : 0;
+
+    for (i = 0; i < files.length; i++) {
+        var file = files[i];
+        try {
+            if (!file.exists) {
+                throw new Error("File not found");
+            }
+            var outcome = importOneFile(file, args);
+            var item = outcome.item;
+            if (files.length === 1 && hasValue(args.itemName)) {
+                item.name = String(args.itemName);
+            }
+            if (targetFolder && !outcome.reused) {
+                item.parentFolder = targetFolder;
+            }
+            try {
+                if (item instanceof FootageItem) {
+                    if (hasValue(args.conformFrameRate)) { item.mainSource.conformFrameRate = Number(args.conformFrameRate); }
+                    if (hasValue(args.loop)) { item.mainSource.loop = Number(args.loop); }
+                }
+            } catch (interpretError) {}
+            var info = describeImportedItem(item);
+            info.source = file.fsName;
+            if (outcome.reused) {
+                info.reused = true;
+            }
+            imported.push(info);
+
+            if (comp && item instanceof AVItem) {
+                var layer = comp.layers.add(item);
+                layer.startTime = startTime;
+                if (args.sequenceInComp) {
+                    startTime = layer.outPoint;
+                }
+                layers.push(layerSummary(layer));
+            }
+        } catch (error) {
+            failed.push({ file: file.fsName, error: error.toString() });
+        }
+    }
+
+    var result = {
+        status: imported.length > 0 ? "success" : "error",
+        imported: imported,
+        failed: failed.length ? failed : undefined
+    };
+    if (comp) {
+        result.composition = compSummary(comp);
+        result.layers = layers;
+    }
+    if (imported.length === 0) {
+        result.message = "Nothing was imported." + (failed.length ? " First error: " + failed[0].error : "");
+    } else if (failed.length) {
+        result.message = imported.length + " imported, " + failed.length + " failed.";
+    }
+    return result;
+}
+
+function withAepExtension(path) {
+    return /\.aep[x]?$/i.test(path) ? path : path + ".aep";
+}
+
+function ensureParentFolder(file) {
+    var parent = file.parent;
+    if (parent && !parent.exists && !parent.create()) {
+        throw new Error("Could not create the folder " + parent.fsName);
+    }
+}
+
+function saveProjectTo(path, overwrite) {
+    var file = new File(withAepExtension(path));
+    var current = app.project.file;
+    var sameAsCurrent = current && current.fsName.toLowerCase() === file.fsName.toLowerCase();
+    if (file.exists && !sameAsCurrent && !overwrite) {
+        throw new Error("A file already exists at " + file.fsName + ". Pass overwrite: true to replace it, or choose another path.");
+    }
+    ensureParentFolder(file);
+    if (!app.project.save(file)) {
+        throw new Error("After Effects did not save to " + file.fsName + ".");
+    }
+    return app.project.file ? app.project.file.fsName : file.fsName;
+}
+
+function saveProject(args) {
+    var target = args.filePath;
+    if (args.useDialog) {
+        var picked = File.saveDialog("Save the After Effects project as", "After Effects Project:*.aep");
+        if (!picked) {
+            return { status: "error", message: "No location was chosen in the dialog; nothing was saved." };
+        }
+        target = picked.fsName;
+    }
+    var savedPath;
+    if (hasValue(target)) {
+        savedPath = saveProjectTo(target, !!args.overwrite || !!args.useDialog);
+    } else if (app.project.file) {
+        app.project.save();
+        savedPath = app.project.file.fsName;
+    } else {
+        throw new Error("The project has never been saved. Give filePath (for example C:/Projects/Promo/promo.aep) or useDialog: true.");
+    }
+    return { status: "success", path: savedPath };
+}
+
+// Deal with unsaved changes before the project is replaced: save, discard or refuse.
+function handleUnsavedChanges(mode) {
+    var project = app.project;
+    if (!project || !project.dirty) {
+        return "clean";
+    }
+    if (mode === "save") {
+        if (!project.file) {
+            throw new Error("The current project has unsaved changes and has never been saved. Save it first with save-project (filePath), or pass unsavedChanges: 'discard'.");
+        }
+        project.save();
+        return "saved";
+    }
+    if (mode === "discard") {
+        return "discarded";
+    }
+    throw new Error("The current project has unsaved changes. Pass unsavedChanges: 'save' or 'discard'.");
+}
+
+function currentProjectSummary() {
+    return {
+        name: app.project.file ? app.project.file.name : "Untitled Project",
+        path: app.project.file ? app.project.file.fsName : null,
+        numItems: app.project.numItems
+    };
+}
+
+function newProject(args) {
+    var previous = handleUnsavedChanges(args.unsavedChanges);
+    app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES);
+    app.newProject();
+    if (hasValue(args.bitsPerChannel)) {
+        app.project.bitsPerChannel = Number(args.bitsPerChannel);
+    }
+    var result = { status: "success", previousProject: previous, project: null };
+    if (hasValue(args.savePath)) {
+        saveProjectTo(args.savePath, !!args.overwrite);
+    }
+    result.project = currentProjectSummary();
+    return result;
+}
+
+function openProject(args) {
+    var path = args.filePath;
+    if (args.useDialog) {
+        var picked = File.openDialog("Open an After Effects project", "After Effects Project:*.aep;*.aepx", false);
+        if (!picked) {
+            return { status: "error", message: "No project was chosen in the dialog." };
+        }
+        path = picked.fsName;
+    }
+    if (!hasValue(path)) {
+        throw new Error("filePath is required (or useDialog: true).");
+    }
+    var file = new File(path);
+    if (!file.exists) {
+        throw new Error("Project not found: " + file.fsName);
+    }
+    var previous = handleUnsavedChanges(args.unsavedChanges);
+    app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES);
+    var opened = app.open(file);
+    if (!opened) {
+        throw new Error("After Effects could not open " + file.fsName + ".");
+    }
+    return { status: "success", previousProject: previous, project: currentProjectSummary() };
+}
+
+function closeProject(args) {
+    var previous = handleUnsavedChanges(args.unsavedChanges);
+    app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES);
+    return { status: "success", previousProject: previous, message: "Project closed; After Effects now has an empty untitled project." };
+}
+
 var COMMANDS = {
     ping: ping,
     getProjectInfo: getProjectInfo,
@@ -4270,11 +4571,14 @@ var COMMANDS = {
     undo: undo,
     exportAnimation: exportAnimation,
     applyAnimation: applyAnimation,
-    copyAnimation: copyAnimation
+    copyAnimation: copyAnimation,
+    newProject: newProject,
+    openProject: openProject,
+    closeProject: closeProject
 };
 
 // Commands that manage their own undo steps (they must not run inside another undo group).
-var SELF_MANAGED_UNDO = { tryChange: true, undo: true };
+var SELF_MANAGED_UNDO = { tryChange: true, undo: true, newProject: true, openProject: true, closeProject: true, saveProject: true };
 
 function executeCommand(commandData) {
     var command = commandData.command;

@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { z } from "zod";
@@ -286,6 +287,10 @@ Bridge folder: ${BRIDGE_DIR}
 - copy-animation, save-animation, list-animations and apply-animation reuse motion between layers.
 - Expression errors are reported by set-property, setLayerExpression and find-expression-errors.
 
+## Projects and files
+- new-project, open-project, close-project and save-project manage projects; they never discard unsaved work unless told to (unsavedChanges).
+- import-footage takes files, lists, whole folders or a dialog, from any path (~ and %VARS% work), into project folders.
+
 ## Seeing your work
 - render-frame-preview returns a PNG of a comp frame. Use downsample for large comps.
 
@@ -439,29 +444,168 @@ bridgeTool("create-composition", {
   command: "createComposition",
 });
 
-bridgeTool("import-footage", {
-  title: "Import footage",
-  description: `Import a file (video, image, audio, image sequence) into the project, optionally adding it to a composition. ${COMP_NOTE}`,
-  inputSchema: {
-    filePath: z.string().describe("Absolute path of the file to import."),
-    sequence: z.boolean().optional().describe("Import as an image sequence (pass the first frame)."),
-    itemName: z.string().optional().describe("Rename the imported project item."),
-    addToComp: z.boolean().optional().describe("Also add the footage as a layer to the target composition."),
-    startTime: z.number().optional().describe("Layer start time in seconds when addToComp is true."),
-    ...compTarget,
+/** Accept paths as people type them: quotes, ~, %VAR% / $VAR, relative to the home folder. */
+function resolveUserPath(input: string): string {
+  let p = input.trim().replace(/^["']|["']$/g, "");
+  p = p.replace(/%([^%]+)%/g, (whole, name) => process.env[name] ?? whole);
+  p = p.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (whole, name) => process.env[name] ?? whole);
+  if (p === "~" || p.startsWith("~/") || p.startsWith("~\\")) {
+    p = path.join(os.homedir(), p.slice(1));
+  }
+  return path.isAbsolute(p) ? path.normalize(p) : path.resolve(os.homedir(), p);
+}
+
+const DIALOG_TIMEOUT_MS = 600_000;
+const unsavedChanges = z
+  .enum(["save", "discard"])
+  .optional()
+  .describe("What to do if the open project has unsaved changes. Without it, the tool refuses rather than lose work.");
+
+server.registerTool(
+  "import-footage",
+  {
+    title: "Import footage",
+    description:
+      "Import files from anywhere on this computer or the network: one file, a list, a whole folder (optionally recursive, filtered by extension), " +
+      "or files the user picks in a dialog. Handles video, audio, images, image sequences, and Photoshop/Illustrator files as layered compositions " +
+      "(importAs). Can place items in a project folder (created if missing), skip files already in the project, and add them to a composition " +
+      `one after another. Paths may use ~ or %USERPROFILE%. ${COMP_NOTE}`,
+    inputSchema: {
+      filePath: z.string().optional().describe("A file to import."),
+      filePaths: z.array(z.string()).max(1000).optional().describe("Several files to import."),
+      folderPath: z.string().optional().describe("Import every file in this folder."),
+      recursive: z.boolean().optional().describe("Include subfolders of folderPath."),
+      extensions: z.array(z.string()).optional().describe("Only these extensions from folderPath, e.g. ['mp4','mov','wav']."),
+      useDialog: z.boolean().optional().describe("Let the user choose files in After Effects' open dialog."),
+      sequence: z.boolean().optional().describe("Import as an image sequence (give the first frame, or a folder of frames)."),
+      forceAlphabetical: z.boolean().optional().describe("Image sequences: use alphabetical order."),
+      importAs: z
+        .enum(["footage", "comp", "compCroppedLayers", "project"])
+        .optional()
+        .describe("Layered files (PSD, AI) as a composition, or an .aep as a nested project. Default: footage."),
+      projectFolder: z.string().optional().describe("Project panel folder to put the items in, e.g. 'Footage/Shots'."),
+      skipDuplicates: z.boolean().optional().describe("Reuse items already imported from the same file (default true)."),
+      itemName: z.string().optional().describe("Rename the item (single file only)."),
+      conformFrameRate: z.number().positive().optional().describe("Interpret footage at this frame rate."),
+      loop: z.number().int().positive().optional().describe("Loop the footage this many times."),
+      addToComp: z.boolean().optional().describe("Also add the imported items as layers to the target composition."),
+      startTime: z.number().optional().describe("Start time in seconds for the first added layer."),
+      sequenceInComp: z.boolean().optional().describe("Place added layers one after another instead of all at startTime."),
+      ...compTarget,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
-  command: "importFootage",
+  async (args, extra) => {
+    try {
+      const payload: Record<string, unknown> = { ...args };
+      const missing: string[] = [];
+      if (args.filePath) {
+        payload.filePath = resolveUserPath(args.filePath);
+        if (!fs.existsSync(payload.filePath as string)) missing.push(payload.filePath as string);
+      }
+      if (args.filePaths) {
+        payload.filePaths = args.filePaths.map(resolveUserPath);
+        missing.push(...(payload.filePaths as string[]).filter((p) => !fs.existsSync(p)));
+      }
+      if (args.folderPath) {
+        payload.folderPath = resolveUserPath(args.folderPath);
+        const folder = payload.folderPath as string;
+        if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) missing.push(folder);
+      }
+      if (!args.filePath && !args.filePaths && !args.folderPath && !args.useDialog) {
+        throw new BridgeError("Give filePath, filePaths, folderPath, or useDialog: true.");
+      }
+      // A missing single file or folder fails early. In a list, the files that exist are still imported and the rest reported.
+      const listPaths = (payload.filePaths as string[] | undefined) ?? [];
+      const listAllMissing = listPaths.length > 0 && listPaths.every((p) => missing.includes(p));
+      const singleMissing = missing.some((p) => !listPaths.includes(p));
+      if (singleMissing || (listAllMissing && !args.filePath && !args.folderPath && !args.useDialog)) {
+        throw new BridgeError(`Not found: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ` and ${missing.length - 10} more` : ""}`);
+      }
+      return await callBridge("importFootage", payload, extra as ToolExtra, args.useDialog ? DIALOG_TIMEOUT_MS : 300_000);
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+server.registerTool(
+  "save-project",
+  {
+    title: "Save project",
+    description:
+      "Save the project in place, to a path you choose (Save As: missing folders are created and .aep is added), or to a location the user picks " +
+      "in a dialog. Refuses to replace an existing file unless overwrite is true. Paths may use ~ or %USERPROFILE%.",
+    inputSchema: {
+      filePath: z.string().optional().describe("Where to save, e.g. 'D:/Projects/Promo/promo_v2.aep'. Required if the project was never saved."),
+      overwrite: z.boolean().optional().describe("Replace an existing file at filePath."),
+      useDialog: z.boolean().optional().describe("Let the user choose the location in a Save dialog."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    const payload = { ...args, filePath: args.filePath ? resolveUserPath(args.filePath) : undefined };
+    return callBridge("saveProject", payload, extra as ToolExtra, args.useDialog ? DIALOG_TIMEOUT_MS : 300_000);
+  },
+);
+
+server.registerTool(
+  "new-project",
+  {
+    title: "New project",
+    description:
+      "Start a new, empty After Effects project, optionally saving it straight away to savePath. If the open project has unsaved changes, " +
+      "pass unsavedChanges: 'save' or 'discard'; otherwise the tool refuses so no work is lost.",
+    inputSchema: {
+      unsavedChanges,
+      savePath: z.string().optional().describe("Save the new project here (folders are created, .aep added)."),
+      overwrite: z.boolean().optional().describe("Replace an existing file at savePath."),
+      bitsPerChannel: z.union([z.literal(8), z.literal(16), z.literal(32)]).optional().describe("Project color depth."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async (args, extra) =>
+    callBridge("newProject", { ...args, savePath: args.savePath ? resolveUserPath(args.savePath) : undefined }, extra as ToolExtra, 300_000),
+);
+
+server.registerTool(
+  "open-project",
+  {
+    title: "Open project",
+    description:
+      "Open an .aep project from a path or a dialog. If the open project has unsaved changes, pass unsavedChanges: 'save' or 'discard'.",
+    inputSchema: {
+      filePath: z.string().optional().describe("Project to open. Paths may use ~ or %USERPROFILE%."),
+      useDialog: z.boolean().optional().describe("Let the user choose the project in an Open dialog."),
+      unsavedChanges,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const filePath = args.filePath ? resolveUserPath(args.filePath) : undefined;
+      if (filePath && !fs.existsSync(filePath)) {
+        throw new BridgeError(`Project not found: ${filePath}`);
+      }
+      if (!filePath && !args.useDialog) {
+        throw new BridgeError("Give filePath or useDialog: true.");
+      }
+      return await callBridge("openProject", { ...args, filePath }, extra as ToolExtra, args.useDialog ? DIALOG_TIMEOUT_MS : 300_000);
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+bridgeTool("close-project", {
+  title: "Close project",
+  description: "Close the open project, leaving an empty untitled one. Pass unsavedChanges: 'save' or 'discard' if it has unsaved changes.",
+  inputSchema: { unsavedChanges },
+  command: "closeProject",
+  destructive: true,
 });
 
-bridgeTool("save-project", {
-  title: "Save project",
-  description: "Save the project. Pass filePath to save to a new .aep location (Save As); required if the project was never saved.",
-  inputSchema: {
-    filePath: z.string().optional().describe("Absolute .aep path for Save As."),
-  },
-  command: "saveProject",
-  idempotent: true,
-});
+
 
 bridgeTool("add-to-render-queue", {
   title: "Add to Render Queue",
