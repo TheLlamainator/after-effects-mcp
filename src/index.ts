@@ -2,6 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { execFile } from "child_process";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -18,14 +19,26 @@ import {
 } from "./bridge.js";
 import { collectPresetFiles, getDefaultPresetRoots, uniqueExistingDirs } from "./presets.js";
 import { WavError, analyzeWav } from "./wav.js";
+import { EXPRESSION_PRESETS, expressionPreset } from "./expressions.js";
+import { type Rgba, contactSheet, decodePng, drawGrid, drawMarkers, encodePng, resizeToWidth, toGray } from "./image.js";
+import { type GrayFrame, trackPoints } from "./tracker.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 const RAW_SCRIPTS_ENABLED = /^(1|true|yes)$/i.test(process.env.AE_MCP_ALLOW_RAW_SCRIPTS ?? "");
 /** Largest preview image returned inline; bigger frames should be downsampled. */
 const MAX_PREVIEW_BYTES = 4_500_000;
 
-const server = new McpServer({ name: "AfterEffectsServer", version: VERSION });
+/** Sent once when the client connects, so tools don't repeat it. */
+const INSTRUCTIONS = `Controls Adobe After Effects through a bridge running inside it. Every change is one undo step ("MCP: <command>").
+Targets: compId|compName|compIndex (none = active comp); layerId|layerName|layerIndex.
+Property paths: array from the layer down of matchNames, names or 1-based indexes, e.g. ["ADBE Transform Group","ADBE Position"], ["ADBE Effect Parade",1,"Blurriness"], or "Transform/Opacity". get-properties shows exact paths.
+Values: numbers; arrays for multi-dimensional; colors [r,g,b] 0-1; paths {vertices,inTangents?,outTangents?,closed?}; Source Text "text" or {text,font,fontSize,fillColor,strokeColor,strokeWidth,tracking,leading,justification}; markers {comment,duration}.
+Object targets (get/set-attributes, call-method): project, item(itemId|itemName|itemIndex), comp, layer, property(+path), footageSource, renderQueue, renderQueueItem(rqIndex), outputModule(rqIndex,omIndex), viewer, app(read).
+References in values/args: {"$item":id|name} {"$comp":..} {"$layer":id|name} {"$property":path} {"$file":path} {"$folder":path} {"$enum":"BlendingMode.SCREEN"} {"$marker":{..}} {"$ease":{speed,influence}}. Enum attributes accept names ("SCREEN").
+Workflow: describe-comp to orient; get-selection for "this"; preview (or screenshot) to see results; batch for many steps; try-change to compare options. Image coordinates x scale = comp pixels.`;
+
+const server = new McpServer({ name: "AfterEffectsServer", version: VERSION }, { instructions: INSTRUCTIONS });
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -36,8 +49,29 @@ type ToolExtra = {
   sendNotification: (notification: any) => Promise<void>;
 };
 
+/** Smaller results: round floats, drop null/undefined and empty arrays. Saves tokens on every call. */
+function compact(value: unknown): unknown {
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? value : Math.round(value * 1e4) / 1e4;
+  }
+  if (Array.isArray(value)) {
+    return value.map(compact);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (v === null || v === undefined || (Array.isArray(v) && v.length === 0)) {
+        continue;
+      }
+      out[key] = compact(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 function textResult(value: unknown, isError = false): CallToolResult {
-  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const text = typeof value === "string" ? value : JSON.stringify(compact(value));
   return isError ? { content: [{ type: "text", text }], isError: true } : { content: [{ type: "text", text }] };
 }
 
@@ -78,7 +112,6 @@ async function callBridge(
 }
 
 interface BridgeToolSpec<S extends z.ZodRawShape> {
-  title: string;
   description: string;
   inputSchema: S;
   /** Name of the command in the bridge panel's dispatch table. */
@@ -95,11 +128,9 @@ function bridgeTool<S extends z.ZodRawShape>(name: string, spec: BridgeToolSpec<
   server.registerTool(
     name,
     {
-      title: spec.title,
       description: spec.description,
       inputSchema: spec.inputSchema,
       annotations: {
-        title: spec.title,
         readOnlyHint: spec.readOnly ?? false,
         destructiveHint: spec.readOnly ? false : spec.destructive ?? false,
         idempotentHint: spec.readOnly ? true : spec.idempotent ?? false,
@@ -113,76 +144,56 @@ function bridgeTool<S extends z.ZodRawShape>(name: string, spec: BridgeToolSpec<
   );
 }
 
-const COMP_NOTE = "Target the composition with compId, compName or compIndex; with none, the active composition is used.";
+// Addressing rules live in the server instructions (sent once), not in every tool.
+const COMP_NOTE = "";
 
 const compTarget = {
-  compId: z.number().int().positive().optional().describe("Composition ID (stable; from list-compositions or get-project-info)."),
-  compName: z.string().optional().describe("Composition name."),
-  compIndex: z
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .describe("1-based project item index (folders and footage count too). Prefer compId or compName."),
+  compId: z.number().int().optional(),
+  compName: z.string().optional(),
+  compIndex: z.number().int().optional(),
 };
 
 const layerTarget = {
-  layerId: z.number().int().positive().optional().describe("Layer ID (stable across reordering; from get-layers). After Effects 22+."),
-  layerName: z.string().optional().describe("Layer name."),
-  layerIndex: z.number().int().positive().optional().describe("1-based layer index in the composition."),
+  layerId: z.number().int().optional(),
+  layerName: z.string().optional(),
+  layerIndex: z.number().int().optional(),
 };
 
 const vector = z.array(z.number());
-const rgb01 = z.array(z.number().min(0).max(1)).length(3).describe("RGB color with channels from 0 to 1.");
+const rgb01 = z.array(z.number().min(0).max(1)).length(3).describe("[r,g,b] 0-1");
 
-const easeSpec = z.union([
-  z.object({
-    speed: z.number().optional().describe("Temporal speed."),
-    influence: z.number().min(0.1).max(100).optional().describe("Temporal influence (0.1-100)."),
-  }),
-  z
-    .array(
-      z.object({
-        speed: z.number().optional().describe("Per-dimension speed."),
-        influence: z.number().min(0.1).max(100).optional().describe("Per-dimension influence (0.1-100)."),
-      }),
-    )
-    .min(1),
-]);
+const easeSpec = z.any().describe("{speed,influence} or one per dimension");
 
 const keyframeOptions = z
   .object({
-    easyEase: z.boolean().optional().describe("Apply Easy Ease to the keyframe."),
-    easyEaseInfluence: z.number().min(0.1).max(100).optional().describe("Influence used when easyEase is true (default 33.333)."),
-    interpolationIn: z.enum(["linear", "bezier", "hold"]).optional().describe("Incoming interpolation type."),
-    interpolationOut: z.enum(["linear", "bezier", "hold"]).optional().describe("Outgoing interpolation type."),
-    temporalContinuous: z.boolean().optional().describe("Enable or disable temporal continuity."),
-    temporalAutoBezier: z.boolean().optional().describe("Enable or disable temporal auto-bezier."),
-    roving: z.boolean().optional().describe("Set roving keyframe when the property supports it."),
+    easyEase: z.boolean().optional(),
+    easyEaseInfluence: z.number().min(0.1).max(100).optional(),
+    interpolationIn: z.enum(["linear", "bezier", "hold"]).optional(),
+    interpolationOut: z.enum(["linear", "bezier", "hold"]).optional(),
     easeIn: easeSpec.optional(),
     easeOut: easeSpec.optional(),
-    spatialTangentsIn: vector.optional().describe("Incoming spatial tangent, e.g. [x,y] or [x,y,z]."),
-    spatialTangentsOut: vector.optional().describe("Outgoing spatial tangent, e.g. [x,y] or [x,y,z]."),
-    spatialContinuous: z.boolean().optional().describe("Enable or disable spatial continuity."),
-    spatialAutoBezier: z.boolean().optional().describe("Enable or disable spatial auto-bezier."),
+    temporalContinuous: z.boolean().optional(),
+    temporalAutoBezier: z.boolean().optional(),
+    roving: z.boolean().optional(),
+    spatialTangentsIn: vector.optional(),
+    spatialTangentsOut: vector.optional(),
+    spatialContinuous: z.boolean().optional(),
+    spatialAutoBezier: z.boolean().optional(),
   })
   .optional()
-  .describe("Graph and easing controls for the keyframe.");
+  .describe("Easing/interpolation for the keys");
 
 const effectTarget = {
-  effectIndex: z.number().int().positive().optional().describe("1-based index of the effect on the layer."),
-  effectName: z.string().optional().describe("Display name of the effect on the layer."),
-  effectMatchName: z.string().optional().describe("matchName of the effect on the layer."),
+  effectIndex: z.number().int().positive().optional(),
+  effectName: z.string().optional(),
+  effectMatchName: z.string().optional(),
 };
 
 const effectPropertyTarget = {
-  propertyPath: z
-    .array(z.union([z.string(), z.number().int().positive()]))
-    .optional()
-    .describe("Path from the effect to the property, e.g. ['Compositing Options', 'Effect Opacity'] or [3, 1]."),
-  propertyName: z.string().optional().describe("Property name or matchName directly under the effect."),
-  propertyIndex: z.number().int().positive().optional().describe("Property index directly under the effect."),
-  keyframeIndex: z.number().int().positive().optional().describe("Edit this existing keyframe instead of finding one by time."),
+  propertyPath: z.array(z.union([z.string(), z.number().int().positive()])).optional().describe("Path inside the effect"),
+  propertyName: z.string().optional(),
+  propertyIndex: z.number().int().positive().optional(),
+  keyframeIndex: z.number().int().positive().optional(),
 };
 
 const EFFECT_TEMPLATES = [
@@ -265,16 +276,16 @@ server.registerPrompt(
 
 const HELP_TEXT = `# After Effects MCP
 
-Commands run in After Effects through the "MCP Bridge Auto" panel (Window > mcp-bridge-auto.jsx).
-Keep the panel open with "Auto-run commands" ticked. Every tool waits for its own result; you do not
-need get-results unless a tool reports a timeout.
+Commands run in After Effects through the bridge, which starts with After Effects and runs them
+automatically (Window > mcp-bridge-auto.jsx shows an optional log panel). Every tool waits for its own
+result; you do not need get-results unless a tool reports a timeout.
 
 Bridge folder: ${BRIDGE_DIR}
 
 ## Addressing
 - Compositions: compId (stable), compName, or compIndex (project item index). With none, the active comp is used.
 - Layers: layerId (stable, AE 22+), layerName, or layerIndex.
-- Use list-compositions and get-layers to find IDs.
+- Use list-compositions and describe-comp to find IDs.
 - Each change is one undo step in After Effects, named "MCP: <command>".
 
 ## Reaching anything on a layer
@@ -285,7 +296,7 @@ Bridge folder: ${BRIDGE_DIR}
 - describe-comp gives a one-call overview of a composition; start there.
 - try-change previews a change (before/after frames) and undoes it unless keep is true; undo steps back.
 - copy-animation, save-animation, list-animations and apply-animation reuse motion between layers.
-- Expression errors are reported by set-property, setLayerExpression and find-expression-errors.
+- Expression errors are reported by set-property, expression and find-expression-errors.
 
 ## Projects and files
 - new-project, open-project, close-project and save-project manage projects; they never discard unsaved work unless told to (unsavedChanges).
@@ -298,7 +309,16 @@ Bridge folder: ${BRIDGE_DIR}
 - set-selection + run-menu-command reach menu-only features; list-fonts and get-render-queue help with text and output.
 
 ## Seeing your work
-- render-frame-preview returns a PNG of a comp frame. Use downsample for large comps.
+- preview renders frames (contact sheet for several; grid for coordinates); screenshot shows the AE window.
+
+## 3D, expressions, tracking, roto and drawing
+- set-comp-settings changes size, frame rate, duration, renderer, motion blur and more.
+- setup-3d: renderer, 3D layers, camera with depth of field, camera moves, lights and shadows.
+- expression: presets (wiggle, loop, follow, lookAt, counter, typewriter, ...) or your own source; test:true checks it first.
+- track: find points with preview grid:true, then track them and apply to nulls, a property, a mask or a corner pin.
+- roto-mask animates mask shapes over time; draw makes shape layers, paths and write-on strokes.
+- Roto Brush, Paint and the built-in tracker panel cannot be scripted; use roto-mask, draw and track. Warp Stabilizer and
+  3D Camera Tracker can be added with apply-effect (they analyse by themselves).
 
 ## Common effect matchNames
 - Gaussian Blur: ADBE Gaussian Blur 2 · Directional Blur: ADBE Motion Blur · Radial Blur: ADBE Radial Blur
@@ -325,19 +345,17 @@ AE_MCP_TIMEOUT_MS (default 60000), AE_MCP_PICKUP_TIMEOUT_MS (default 15000), AE_
 server.registerTool(
   "get-help",
   {
-    title: "Help",
-    description: "How to use this After Effects integration: addressing, effect matchNames, templates, and settings.",
+    description: "Usage notes and common matchNames.",
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async () => textResult(HELP_TEXT),
 );
 
+
 server.registerTool(
   "get-results",
   {
-    title: "Last bridge result",
-    description:
-      "Return the last result written by After Effects. Only needed when a tool timed out; compare _requestId with the ID in the timeout message.",
+    description: "Last bridge result; only needed after a timeout (match _requestId).",
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async () => {
@@ -350,65 +368,20 @@ server.registerTool(
 );
 
 bridgeTool("check-bridge", {
-  title: "Check bridge",
-  description: "Check that After Effects and the MCP Bridge Auto panel are responding. Returns the bridge and After Effects versions.",
+  description: "Check AE and the bridge respond; versions.",
   inputSchema: {},
   command: "ping",
   readOnly: true,
 });
 
-const RUN_SCRIPT_COMMANDS = [
-  "getProjectInfo",
-  "listCompositions",
-  "getLayerInfo",
-  "createComposition",
-  "createTextLayer",
-  "createShapeLayer",
-  "createSolidLayer",
-  "createAdjustmentLayer",
-  "centerLayers",
-  "getLayerClipFrames",
-  "setLayerProperties",
-  "setLayerKeyframe",
-  "setLayerExpression",
-  "applyEffect",
-  "applyEffectTemplate",
-  "listLayerEffects",
-  "listAvailableEffects",
-  "setEffectProperty",
-  "setEffectKeyframe",
-  "applyLayerPreset",
-  "removeLayerEffect",
-  "addMarker",
-  "setLayerAudioLevels",
-  "getLayerAudioInfo",
-  "addMarkersFromArray",
-  "bridgeTestEffects",
-] as const;
 
-server.registerTool(
-  "run-script",
-  {
-    title: "Run bridge command",
-    description:
-      "Run one of the bridge's predefined commands by name with a parameters object, and wait for the result. " +
-      "Prefer the dedicated tools; this exists for compatibility.",
-    inputSchema: {
-      script: z.enum(RUN_SCRIPT_COMMANDS).describe("Name of the predefined command to run."),
-      parameters: z.record(z.any()).optional().describe("Parameters for the command."),
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  },
-  async ({ script, parameters }, extra) => callBridge(script, parameters ?? {}, extra as ToolExtra),
-);
 
 // ---------------------------------------------------------------------------
 // Project and compositions
 // ---------------------------------------------------------------------------
 
 bridgeTool("get-project-info", {
-  title: "Project info",
-  description: "Project name, path, unsaved state, item counts, project items (with index and ID), and the active composition.",
+  description: "Project path, dirty state, items with IDs.",
   inputSchema: {
     maxItems: z.number().int().positive().max(5000).optional().describe("Maximum project items to list (default 200)."),
   },
@@ -417,24 +390,15 @@ bridgeTool("get-project-info", {
 });
 
 bridgeTool("list-compositions", {
-  title: "List compositions",
-  description: "List all compositions with ID, project item index, size, duration, frame rate and layer count.",
+  description: "All comps: ID, size, duration, fps.",
   inputSchema: {},
   command: "listCompositions",
   readOnly: true,
 });
 
-bridgeTool("get-layers", {
-  title: "List layers",
-  description: `List the layers of a composition with index, ID, name, type, timing, parent, switches and effect count. ${COMP_NOTE}`,
-  inputSchema: { ...compTarget },
-  command: "getLayerInfo",
-  readOnly: true,
-});
 
 bridgeTool("create-composition", {
-  title: "Create composition",
-  description: "Create a new composition.",
+  description: "New composition.",
   inputSchema: {
     name: z.string().describe("Name of the composition"),
     width: z.number().int().positive().describe("Width in pixels"),
@@ -470,12 +434,7 @@ const unsavedChanges = z
 server.registerTool(
   "import-footage",
   {
-    title: "Import footage",
-    description:
-      "Import files from anywhere on this computer or the network: one file, a list, a whole folder (optionally recursive, filtered by extension), " +
-      "or files the user picks in a dialog. Handles video, audio, images, image sequences, and Photoshop/Illustrator files as layered compositions " +
-      "(importAs). Can place items in a project folder (created if missing), skip files already in the project, and add them to a composition " +
-      `one after another. Paths may use ~ or %USERPROFILE%. ${COMP_NOTE}`,
+    description: "Import from any path (~ and %VARS% ok): filePath, filePaths, folderPath (recursive, extensions) or a dialog. Sequences, PSD/AI as comps (importAs), 3D models, project folders, add to comp.",
     inputSchema: {
       filePath: z.string().optional().describe("A file to import."),
       filePaths: z.array(z.string()).max(1000).optional().describe("Several files to import."),
@@ -538,10 +497,7 @@ server.registerTool(
 server.registerTool(
   "save-project",
   {
-    title: "Save project",
-    description:
-      "Save the project in place, to a path you choose (Save As: missing folders are created and .aep is added), or to a location the user picks " +
-      "in a dialog. Refuses to replace an existing file unless overwrite is true. Paths may use ~ or %USERPROFILE%.",
+    description: "Save in place, to filePath (folders created, .aep added, overwrite needs overwrite:true), or via dialog.",
     inputSchema: {
       filePath: z.string().optional().describe("Where to save, e.g. 'D:/Projects/Promo/promo_v2.aep'. Required if the project was never saved."),
       overwrite: z.boolean().optional().describe("Replace an existing file at filePath."),
@@ -558,10 +514,7 @@ server.registerTool(
 server.registerTool(
   "new-project",
   {
-    title: "New project",
-    description:
-      "Start a new, empty After Effects project, optionally saving it straight away to savePath. If the open project has unsaved changes, " +
-      "pass unsavedChanges: 'save' or 'discard'; otherwise the tool refuses so no work is lost.",
+    description: "New empty project, optionally saved to savePath. unsavedChanges: save|discard if the open project is dirty.",
     inputSchema: {
       unsavedChanges,
       savePath: z.string().optional().describe("Save the new project here (folders are created, .aep added)."),
@@ -577,9 +530,7 @@ server.registerTool(
 server.registerTool(
   "open-project",
   {
-    title: "Open project",
-    description:
-      "Open an .aep project from a path or a dialog. If the open project has unsaved changes, pass unsavedChanges: 'save' or 'discard'.",
+    description: "Open an .aep (path or dialog). unsavedChanges: save|discard if needed.",
     inputSchema: {
       filePath: z.string().optional().describe("Project to open. Paths may use ~ or %USERPROFILE%."),
       useDialog: z.boolean().optional().describe("Let the user choose the project in an Open dialog."),
@@ -604,8 +555,7 @@ server.registerTool(
 );
 
 bridgeTool("close-project", {
-  title: "Close project",
-  description: "Close the open project, leaving an empty untitled one. Pass unsavedChanges: 'save' or 'discard' if it has unsaved changes.",
+  description: "Close the project. unsavedChanges: save|discard if needed.",
   inputSchema: { unsavedChanges },
   command: "closeProject",
   destructive: true,
@@ -614,10 +564,7 @@ bridgeTool("close-project", {
 
 
 bridgeTool("add-to-render-queue", {
-  title: "Add to Render Queue",
-  description:
-    `Add a composition to the Render Queue, optionally apply render/output templates and an output path, and optionally render. ` +
-    `The result lists available template names. Rendering blocks After Effects until it finishes. ${COMP_NOTE}`,
+  description: "Queue a comp with templates and output path; render:true renders now.",
   inputSchema: {
     ...compTarget,
     outputPath: z.string().optional().describe("Absolute output file path."),
@@ -633,74 +580,12 @@ bridgeTool("add-to-render-queue", {
 // Layers
 // ---------------------------------------------------------------------------
 
-bridgeTool("create-text-layer", {
-  title: "Create text layer",
-  description: `Create a text layer. ${COMP_NOTE}`,
-  inputSchema: {
-    ...compTarget,
-    text: z.string().describe("Text content."),
-    position: vector.optional().describe("Position [x, y] (default comp center at 1920x1080: [960, 540])."),
-    fontSize: z.number().positive().optional().describe("Font size (default 72)."),
-    color: rgb01.optional(),
-    fontFamily: z.string().optional().describe("PostScript font name (default Arial)."),
-    alignment: z.enum(["left", "center", "right"]).optional().describe("Paragraph alignment (default center)."),
-    startTime: z.number().optional().describe("Start time in seconds."),
-    duration: z.number().positive().optional().describe("Duration in seconds (default 5)."),
-  },
-  command: "createTextLayer",
-});
 
-bridgeTool("create-shape-layer", {
-  title: "Create shape layer",
-  description: `Create a shape layer with a rectangle, ellipse, polygon or star. ${COMP_NOTE}`,
-  inputSchema: {
-    ...compTarget,
-    shapeType: z.enum(["rectangle", "ellipse", "polygon", "star"]).optional().describe("Shape (default rectangle)."),
-    name: z.string().optional().describe("Layer name."),
-    position: vector.optional().describe("Position [x, y]."),
-    size: vector.optional().describe("Size [width, height] (default [200, 200])."),
-    points: z.number().int().min(3).optional().describe("Number of points for polygon or star (default 5)."),
-    fillColor: rgb01.optional(),
-    strokeColor: rgb01.optional(),
-    strokeWidth: z.number().min(0).optional().describe("Stroke width; 0 for no stroke (default 0)."),
-    startTime: z.number().optional().describe("Start time in seconds."),
-    duration: z.number().positive().optional().describe("Duration in seconds (default 5)."),
-  },
-  command: "createShapeLayer",
-});
 
-bridgeTool("create-solid-layer", {
-  title: "Create solid layer",
-  description: `Create a solid layer. ${COMP_NOTE}`,
-  inputSchema: {
-    ...compTarget,
-    name: z.string().optional().describe("Layer name."),
-    color: rgb01.optional(),
-    position: vector.optional().describe("Position [x, y]."),
-    size: vector.optional().describe("Size [width, height] (default comp size)."),
-    startTime: z.number().optional().describe("Start time in seconds."),
-    duration: z.number().positive().optional().describe("Duration in seconds (default 5)."),
-  },
-  command: "createSolidLayer",
-});
 
-bridgeTool("create-adjustment-layer", {
-  title: "Create adjustment layer",
-  description: `Create an adjustment layer. ${COMP_NOTE}`,
-  inputSchema: {
-    ...compTarget,
-    name: z.string().optional().describe("Layer name (default Adjustment Layer)."),
-    position: vector.optional().describe("Position [x, y] or [x, y, z]."),
-    size: vector.optional().describe("Size [width, height] (default comp size)."),
-    startTime: z.number().optional().describe("Start time in seconds."),
-    duration: z.number().positive().optional().describe("Duration in seconds."),
-  },
-  command: "createAdjustmentLayer",
-});
 
 bridgeTool("set-layer-properties", {
-  title: "Set layer properties",
-  description: `Set transform, timing and (for text layers) text properties of a layer. ${COMP_NOTE}`,
+  description: "Quick layer settings: position, scale, rotation, opacity, times, text.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -719,36 +604,10 @@ bridgeTool("set-layer-properties", {
   idempotent: true,
 });
 
-bridgeTool("setLayerKeyframe", {
-  title: "Set layer keyframe",
-  description: `Set a keyframe on a layer property (Transform, Effects or Text group) at a time. ${COMP_NOTE}`,
-  inputSchema: {
-    ...compTarget,
-    ...layerTarget,
-    propertyName: z.string().describe("Property name, e.g. 'Position', 'Scale', 'Rotation', 'Opacity'."),
-    timeInSeconds: z.number().describe("Keyframe time in seconds."),
-    value: z.any().describe("Keyframe value, e.g. [x,y] for Position, [w,h] for Scale, degrees for Rotation, 0-100 for Opacity."),
-  },
-  command: "setLayerKeyframe",
-  idempotent: true,
-});
 
-bridgeTool("setLayerExpression", {
-  title: "Set layer expression",
-  description: `Set or remove an expression on a layer property. ${COMP_NOTE}`,
-  inputSchema: {
-    ...compTarget,
-    ...layerTarget,
-    propertyName: z.string().describe("Property name, e.g. 'Position', 'Scale', 'Rotation', 'Opacity'."),
-    expressionString: z.string().describe('Expression source. Pass "" to remove the expression.'),
-  },
-  command: "setLayerExpression",
-  idempotent: true,
-});
 
 bridgeTool("center-layers", {
-  title: "Center layers",
-  description: `Center one layer, the selected layers, or all layers in a composition. ${COMP_NOTE}`,
+  description: "Center layers in the comp.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -759,17 +618,9 @@ bridgeTool("center-layers", {
   idempotent: true,
 });
 
-bridgeTool("get-layer-clip-frames", {
-  title: "Layer clip frames",
-  description: `Get a layer's clip start/end frames, source frame range and duration in frames. ${COMP_NOTE}`,
-  inputSchema: { ...compTarget, ...layerTarget },
-  command: "getLayerClipFrames",
-  readOnly: true,
-});
 
 bridgeTool("duplicate-layer", {
-  title: "Duplicate layer",
-  description: `Duplicate a layer. ${COMP_NOTE}`,
+  description: "Duplicate a layer.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -779,16 +630,14 @@ bridgeTool("duplicate-layer", {
 });
 
 bridgeTool("delete-layer", {
-  title: "Delete layer",
-  description: `Delete a layer from a composition (undoable in After Effects). ${COMP_NOTE}`,
+  description: "Delete a layer.",
   inputSchema: { ...compTarget, ...layerTarget },
   command: "deleteLayer",
   destructive: true,
 });
 
 bridgeTool("move-layer", {
-  title: "Reorder layer",
-  description: `Move a layer to the top or bottom of the stack, or before/after another layer. ${COMP_NOTE}`,
+  description: "Move a layer to top, bottom, before or after another.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -801,8 +650,7 @@ bridgeTool("move-layer", {
 });
 
 bridgeTool("set-layer-parent", {
-  title: "Set layer parent",
-  description: `Parent a layer to another layer, or clear its parent when no parent is given. ${COMP_NOTE}`,
+  description: "Parent or unparent a layer.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -815,8 +663,7 @@ bridgeTool("set-layer-parent", {
 });
 
 bridgeTool("precompose-layers", {
-  title: "Precompose layers",
-  description: `Precompose layers into a new composition. Give the layers by indices, names or IDs. ${COMP_NOTE}`,
+  description: "Precompose layers.",
   inputSchema: {
     ...compTarget,
     layerIndices: z.array(z.number().int().positive()).optional().describe("Layer indices to precompose."),
@@ -836,10 +683,7 @@ bridgeTool("precompose-layers", {
 // ---------------------------------------------------------------------------
 
 bridgeTool("apply-effect", {
-  title: "Apply effect",
-  description:
-    `Add any effect to a layer by matchName (most reliable, e.g. 'ADBE Gaussian Blur 2') or display name, ` +
-    `optionally setting its properties; or apply an .ffx preset with presetPath. ${COMP_NOTE}`,
+  description: "Add an effect by name or matchName, optionally with settings.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -853,8 +697,7 @@ bridgeTool("apply-effect", {
 });
 
 bridgeTool("apply-effect-template", {
-  title: "Apply effect template",
-  description: `Apply a predefined effect combination to a layer. ${COMP_NOTE}`,
+  description: "Apply a ready-made effect look.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -865,8 +708,7 @@ bridgeTool("apply-effect-template", {
 });
 
 bridgeTool("list-layer-effects", {
-  title: "List layer effects",
-  description: `List the effects on a layer, optionally with their property trees and values. ${COMP_NOTE}`,
+  description: "Effects on a layer, with properties.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -879,8 +721,7 @@ bridgeTool("list-layer-effects", {
 });
 
 bridgeTool("list-available-effects", {
-  title: "List installed effects",
-  description: "List effects installed in this After Effects (including plugins), with name, matchName and category. Filter with query.",
+  description: "Search installed effects (names, matchNames).",
   inputSchema: {
     query: z.string().optional().describe("Text to match in effect name, matchName or category."),
     includeObsolete: z.boolean().optional().describe("Include obsolete effects (default false)."),
@@ -891,8 +732,7 @@ bridgeTool("list-available-effects", {
 });
 
 bridgeTool("set-effect-property", {
-  title: "Set effect property",
-  description: `Set the value, keyframe, expression or keyframe easing of any property of an effect on a layer. ${COMP_NOTE}`,
+  description: "Set an effect property: value, keyframe (timeInSeconds), expression, easing.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -907,25 +747,9 @@ bridgeTool("set-effect-property", {
   idempotent: true,
 });
 
-bridgeTool("set-effect-keyframe", {
-  title: "Set effect keyframe",
-  description: `Set a keyframe on an effect property, with optional interpolation and easing. ${COMP_NOTE}`,
-  inputSchema: {
-    ...compTarget,
-    ...layerTarget,
-    ...effectTarget,
-    ...effectPropertyTarget,
-    value: z.any().describe("Value at the keyframe."),
-    timeInSeconds: z.number().optional().describe("Keyframe time in seconds (or give keyframeIndex)."),
-    keyframeOptions,
-  },
-  command: "setEffectKeyframe",
-  idempotent: true,
-});
 
 bridgeTool("remove-effect", {
-  title: "Remove effect",
-  description: `Remove one effect, or all effects, from a layer. ${COMP_NOTE}`,
+  description: "Remove an effect.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -937,8 +761,7 @@ bridgeTool("remove-effect", {
 });
 
 bridgeTool("apply-preset", {
-  title: "Apply preset",
-  description: `Apply an After Effects .ffx animation preset to a layer. ${COMP_NOTE}`,
+  description: "Apply an .ffx preset to a layer.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -981,24 +804,13 @@ function presetSearch(
 server.registerTool(
   "list-presets",
   {
-    title: "List presets",
-    description: "List .ffx presets in the usual Adobe preset folders or the folders you give.",
-    inputSchema: presetSearchSchema,
+    description: "List or search .ffx presets (default Adobe folders).",
+    inputSchema: { query: z.string().optional().describe("Text in file name or path"), ...presetSearchSchema },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
-  async (params) => presetSearch(params, 500),
+  async ({ query, ...params }) => presetSearch(params, query ? 200 : 500, query),
 );
 
-server.registerTool(
-  "search-presets",
-  {
-    title: "Search presets",
-    description: "Search .ffx presets by text in their file name or path.",
-    inputSchema: { query: z.string().describe("Text to find in the preset file name or path."), ...presetSearchSchema },
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-  async ({ query, ...params }) => presetSearch(params, 200, query),
-);
 
 // ---------------------------------------------------------------------------
 // Markers and audio
@@ -1013,8 +825,7 @@ const markerFields = {
 };
 
 bridgeTool("add-marker", {
-  title: "Add marker",
-  description: `Add a layer marker or composition marker. ${COMP_NOTE}`,
+  description: "Add a comp or layer marker.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1026,8 +837,7 @@ bridgeTool("add-marker", {
 });
 
 bridgeTool("add-markers-bulk", {
-  title: "Add markers",
-  description: `Add many layer or composition markers at once, e.g. at the peakTimes from analyze-audio-waveform. ${COMP_NOTE}`,
+  description: "Add many markers at once.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1041,8 +851,7 @@ bridgeTool("add-markers-bulk", {
 });
 
 bridgeTool("set-audio-levels", {
-  title: "Set audio levels",
-  description: `Set a layer's audio levels in dB, per channel if needed, optionally as a keyframe. ${COMP_NOTE}`,
+  description: "Set audio levels (dB), optionally keyframed.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1056,8 +865,7 @@ bridgeTool("set-audio-levels", {
 });
 
 bridgeTool("get-audio-info", {
-  title: "Layer audio info",
-  description: `Audio metadata, source file path, existing markers and audio level keyframes of a layer. ${COMP_NOTE}`,
+  description: "Audio layer info and source file path.",
   inputSchema: { ...compTarget, ...layerTarget },
   command: "getLayerAudioInfo",
   readOnly: true,
@@ -1066,10 +874,7 @@ bridgeTool("get-audio-info", {
 server.registerTool(
   "analyze-audio-waveform",
   {
-    title: "Analyze waveform",
-    description:
-      "Analyze a WAV file (PCM 8/16/24/32-bit or 32/64-bit float, including WAVE_FORMAT_EXTENSIBLE) and return " +
-      "normalized amplitudes over time plus detected peak times. Get the path from get-audio-info's sourceFilePath.",
+    description: "Analyze a WAV file: levels and peak times (for markers).",
     inputSchema: {
       filePath: z.string().describe("Absolute path of the WAV file."),
       numPoints: z.number().int().positive().max(100000).optional().describe("Number of amplitude points (default 200)."),
@@ -1136,63 +941,12 @@ async function waitForPng(filePath: string, timeoutMs: number): Promise<Buffer> 
   throw new BridgeError(`After Effects did not finish writing the preview image (${filePath}).`);
 }
 
-server.registerTool(
-  "render-frame-preview",
-  {
-    title: "Preview frame",
-    description:
-      `Render one frame of a composition and return it as a PNG image, so you can check your work. ` +
-      `Large comps are downsampled automatically; set downsample (1-8) to control it. ${COMP_NOTE}`,
-    inputSchema: {
-      ...compTarget,
-      timeInSeconds: z.number().min(0).optional().describe("Frame time in seconds (default: the comp's current time)."),
-      downsample: z.number().int().min(1).max(8).optional().describe("Resolution divisor: 2 = half size. Default fits about 1920 px wide."),
-    },
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-  async (args, extra) => {
-    ensureBridgeDir();
-    const outputPath = path.join(BRIDGE_DIR, `preview-${randomUUID()}.png`);
-    try {
-      const result = await sendCommand("renderFramePreview", { ...args, outputPath }, {
-        onProgress: progressReporter("renderFramePreview", extra as ToolExtra),
-      });
-      if (result.isError) {
-        return textResult(result.data, true);
-      }
-      const png = await waitForPng(outputPath, 30_000);
-      if (png.length > MAX_PREVIEW_BYTES) {
-        return textResult(
-          {
-            status: "error",
-            message: `The preview is ${(png.length / 1e6).toFixed(1)} MB, too large to return. Try a higher downsample value.`,
-            ...result.data,
-          },
-          true,
-        );
-      }
-      return {
-        content: [
-          { type: "image", data: png.toString("base64"), mimeType: "image/png" },
-          { type: "text", text: JSON.stringify(result.data) },
-        ],
-      };
-    } catch (error) {
-      return errorResult(error);
-    } finally {
-      fs.rm(outputPath, { force: true }, () => undefined);
-    }
-  },
-);
 
 // ---------------------------------------------------------------------------
 // Generic property access: anything on a layer, by path
 // ---------------------------------------------------------------------------
 
-const PATH_NOTE =
-  "A path goes from the layer down, as an array of matchNames, display names or 1-based indexes, e.g. " +
-  "['ADBE Transform Group','ADBE Position'], ['ADBE Effect Parade', 1, 'Blurriness'] or the string 'Transform/Opacity'. " +
-  "get-properties returns the exact path of every property; prefer matchNames, which do not depend on AE's UI language.";
+const PATH_NOTE = "Property path (see instructions)";
 
 const propertyPath = z
   .union([z.array(z.union([z.string(), z.number().int().positive()])).min(1), z.string().min(1)])
@@ -1206,18 +960,10 @@ const keyframeSpec = z
   .passthrough()
   .describe("A keyframe; may also carry any keyframeOptions field (easyEase, easeIn, interpolationOut...) for this key only.");
 
-const VALUE_NOTE =
-  "Values: numbers; arrays for multi-dimensional properties ([x,y] or [x,y,z]); colors as [r,g,b] or [r,g,b,a] from 0 to 1; " +
-  "paths (masks, shape paths) as { vertices: [[x,y],...], inTangents?, outTangents?, closed? }; " +
-  "Source Text as a string or { text, font (PostScript name), fontSize, fillColor, strokeColor, strokeWidth, tracking, leading, justification: left|center|right|full, ... }; " +
-  "markers as { comment, duration, chapter, url, label }.";
+const VALUE_NOTE = "";
 
 bridgeTool("get-properties", {
-  title: "Get layer properties",
-  description:
-    "Read a layer's property tree: every group and property with its name, matchName, path, value, keyframe count, expression and expression error. " +
-    "Covers transform, effects, masks, text, shape contents, layer styles, 3D and material options. " +
-    `Start without a path (depth 2) and drill in with path. ${COMP_NOTE}`,
+  description: "A layer's property tree (paths, values, keys, expressions, errors). No path = 2 levels; drill in with path.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1232,11 +978,7 @@ bridgeTool("get-properties", {
 });
 
 bridgeTool("set-property", {
-  title: "Set any property",
-  description:
-    "Set any property on a layer by path: a value, a keyframe at a time, a list of keyframes with easing, an expression, " +
-    "the on/off switch of an effect, mask or shape item, or its name. Reports expression errors as a failure. " +
-    `If the property is already animated and no time is given, a keyframe is set at the current time, as in the UI. ${VALUE_NOTE} ${COMP_NOTE}`,
+  description: "Set any layer property by path: value, keyframe at time, keyframes[] with easing, expression (errors reported), on/off, rename. Animated + no time = key at playhead.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1255,16 +997,7 @@ bridgeTool("set-property", {
 });
 
 bridgeTool("add-property", {
-  title: "Add property",
-  description:
-    "Add a property to a group on a layer by matchName, e.g. a mask ('ADBE Mask Atom' under 'ADBE Mask Parade'), " +
-    "a shape group ('ADBE Vector Group' under 'ADBE Root Vectors Group', then items such as 'ADBE Vector Shape - Rect', " +
-    "'ADBE Vector Shape - Ellipse', 'ADBE Vector Shape - Star', 'ADBE Vector Shape - Group', 'ADBE Vector Graphic - Fill', " +
-    "'ADBE Vector Graphic - Stroke', 'ADBE Vector Graphic - G-Fill', 'ADBE Vector Filter - Trim', 'ADBE Vector Filter - Repeater', " +
-    "'ADBE Vector Filter - Offset' under its 'ADBE Vectors Group'), an effect (under 'ADBE Effect Parade'), or a text animator " +
-    "('ADBE Text Animator' under ['ADBE Text Properties','ADBE Text Animators'], then e.g. 'ADBE Text Opacity' under its " +
-    "'ADBE Text Animator Properties' and 'ADBE Text Selector' under 'ADBE Text Selectors'). Returns the new property's path. " +
-    COMP_NOTE,
+  description: "Add a property by matchName under parentPath: masks (ADBE Mask Atom in ADBE Mask Parade), shape groups/items (ADBE Vector Group, ADBE Vector Shape - Rect/Ellipse/Star/Group, Graphic - Fill/Stroke/G-Fill, Filter - Trim/Repeater/Offset), effects, text animators (ADBE Text Animator, ADBE Text Opacity, ADBE Text Selector).",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1276,18 +1009,14 @@ bridgeTool("add-property", {
 });
 
 bridgeTool("remove-property", {
-  title: "Remove property",
-  description: `Delete an effect, mask, shape item, text animator or other removable property by path. ${COMP_NOTE}`,
+  description: "Delete an effect, mask, shape item, text animator, etc. by path.",
   inputSchema: { ...compTarget, ...layerTarget, path: propertyPath },
   command: "removeProperty",
   destructive: true,
 });
 
 bridgeTool("get-keyframes", {
-  title: "Get keyframes",
-  description:
-    "List a property's keyframes: time, value, interpolation, temporal ease (speed and influence), continuity, spatial tangents, roving and selection. " +
-    COMP_NOTE,
+  description: "A property's keys: time, value, interpolation, ease, tangents.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1301,12 +1030,7 @@ bridgeTool("get-keyframes", {
 });
 
 bridgeTool("edit-keyframes", {
-  title: "Edit keyframes",
-  description:
-    "Change existing keyframes on a property: delete them, set their value, change interpolation or easing (keyframeOptions), " +
-    "or retime them (shiftSeconds moves them; scaleTime stretches them around scaleAnchorTime). " +
-    "Choose keyframes with keyIndices, fromTime/toTime, selectedOnly, or all. Returns the property's keyframes afterwards. " +
-    COMP_NOTE,
+  description: "Change existing keys (pick by keyIndices, fromTime/toTime, selectedOnly or all): remove, set value, easing (keyframeOptions), or retime (shiftSeconds, scaleTime).",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1328,24 +1052,14 @@ bridgeTool("edit-keyframes", {
 });
 
 bridgeTool("get-selection", {
-  title: "Get selection",
-  description:
-    "What the user has selected in After Effects: the active composition, playhead time, work area, selected layers, " +
-    "selected properties (with paths for set-property) and their selected keyframes, and selected project items. " +
-    "Use it when the user says 'this layer' or 'these keyframes'.",
+  description: "Active comp, playhead, work area, selected layers/properties/keys/items.",
   inputSchema: {},
   command: "getSelection",
   readOnly: true,
 });
 
 bridgeTool("run-menu-command", {
-  title: "Run menu command",
-  description:
-    "Run any After Effects menu command by its menu text (or numeric command ID), optionally after opening a composition, " +
-    "moving the playhead and selecting layers, as most commands act on the selection. Reaches menu-only features such as " +
-    "'Sequence Layers...', 'Convert Expression to Keyframes', 'Convert Audio to Keyframes', 'Create Shapes from Vector Layer', " +
-    "'Create Masks from Text', 'Undo' and 'Redo'. Names must match the menu in AE's UI language exactly. " +
-    "Commands that open a dialog wait for the user.",
+  description: "Run any menu command by its exact menu text (AE UI language) or ID, optionally after opening a comp, moving the playhead and selecting layers.",
   inputSchema: {
     ...compTarget,
     commandName: z.string().optional().describe("Menu text, e.g. 'Convert Expression to Keyframes'."),
@@ -1360,8 +1074,7 @@ bridgeTool("run-menu-command", {
 });
 
 bridgeTool("find-expression-errors", {
-  title: "Find expression errors",
-  description: `List every expression in a composition (or all with allComps) that After Effects reports as failing, with the error text. ${COMP_NOTE}`,
+  description: "List failing expressions in a comp (or allComps).",
   inputSchema: {
     ...compTarget,
     allComps: z.boolean().optional().describe("Check every composition in the project."),
@@ -1382,12 +1095,7 @@ const BATCH_COMMANDS = [
 ] as const;
 
 bridgeTool("batch", {
-  title: "Run several commands",
-  description:
-    "Run several bridge commands in order in one round trip, as a single undo step. Each step is { command, args }, where command is " +
-    "the bridge name of a tool (set-property → setProperty, add-property → addProperty, create-text-layer → createTextLayer, " +
-    "apply-effect → applyEffect, ...) and args are that tool's arguments. Stops at the first failure unless stopOnError is false. " +
-    "Use it to build a whole animation or shape at once.",
+  description: "Run many commands in one call and one undo step. Steps {command, args}; command = camelCase bridge name (setProperty, addLayer, applyEffect, ...).",
   inputSchema: {
     commands: z
       .array(z.object({ command: z.enum(BATCH_COMMANDS), args: z.record(z.any()).optional() }))
@@ -1404,11 +1112,7 @@ bridgeTool("batch", {
 // ---------------------------------------------------------------------------
 
 bridgeTool("describe-comp", {
-  title: "Describe composition",
-  description:
-    "One-call overview of a composition: settings, markers, and every layer with type, parent, timing, switches, blending mode, " +
-    "track matte, source, text, effects, mask and marker counts, which properties are animated (with paths and key ranges), " +
-    `and its expressions with any errors. Use it first to orient yourself. ${COMP_NOTE}`,
+  description: "Comp overview: settings, markers, and every layer (type, parent, timing, switches, effects, animated properties, expressions).",
   inputSchema: {
     ...compTarget,
     includeAnimation: z.boolean().optional().describe("List animated properties and expressions per layer (default true)."),
@@ -1429,11 +1133,7 @@ const MAX_TRY_IMAGE_BYTES = 9_000_000;
 server.registerTool(
   "try-change",
   {
-    title: "Try a change",
-    description:
-      "Preview a change without keeping it: renders the frames, runs the steps (as in batch), renders the frames again, " +
-      "then undoes everything. Returns before and after images. Set keep: true to apply it for real. " +
-      "Use it to compare options before committing to one. " + COMP_NOTE,
+    description: "Preview steps (batch format): renders frames before/after, then undoes unless keep:true.",
     inputSchema: {
       ...compTarget,
       commands: batchSteps,
@@ -1500,10 +1200,7 @@ server.registerTool(
 );
 
 bridgeTool("undo", {
-  title: "Undo",
-  description:
-    "Undo the last steps in After Effects (Edit > Undo). Every MCP change is one undo step named 'MCP: <command>', " +
-    "but the user's own actions are on the same undo stack, so check with describe-comp or get-selection if unsure.",
+  description: "Undo steps in AE (shares the user's undo stack).",
   inputSchema: {
     steps: z.number().int().min(1).max(50).optional().describe("Number of steps to undo (default 1)."),
   },
@@ -1551,11 +1248,7 @@ const applyOptions = {
 };
 
 bridgeTool("copy-animation", {
-  title: "Copy animation",
-  description:
-    "Copy keyframes (with easing), expressions and effects from one layer to other layers, in the same or another composition. " +
-    "The source is chosen with the comp and layer fields. Properties that do not exist on a target are reported as skipped. " +
-    COMP_NOTE,
+  description: "Copy keys (with easing), expressions and effects from the source layer to target layers, same or other comp.",
   inputSchema: {
     ...compTarget,
     ...layerTarget,
@@ -1570,10 +1263,7 @@ bridgeTool("copy-animation", {
 server.registerTool(
   "save-animation",
   {
-    title: "Save animation",
-    description:
-      "Save a layer's keyframes, easing, expressions and effects to the animation library under a name, to apply later with apply-animation. " +
-      `Library folder: ${ANIMATION_DIR}. ${COMP_NOTE}`,
+    description: "Save a layer's keys, easing, expressions and effects to the library by name.",
     inputSchema: {
       ...compTarget,
       ...layerTarget,
@@ -1616,8 +1306,7 @@ server.registerTool(
 server.registerTool(
   "list-animations",
   {
-    title: "List saved animations",
-    description: `List the animations in the library (${ANIMATION_DIR}).`,
+    description: "Saved animations in the library.",
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async () => {
@@ -1649,10 +1338,7 @@ server.registerTool(
 server.registerTool(
   "apply-animation",
   {
-    title: "Apply saved animation",
-    description:
-      "Apply an animation from the library (see list-animations) to one or more layers: keyframes with easing, expressions and effects. " +
-      `Target layers with targetLayerIds/Names/Indices, a single layer field, or useSelection. ${COMP_NOTE}`,
+    description: "Apply a saved animation (list-animations) to layers.",
     inputSchema: {
       ...compTarget,
       ...layerTarget,
@@ -1679,10 +1365,7 @@ server.registerTool(
 // Any object: attributes and methods
 // ---------------------------------------------------------------------------
 
-const OBJECT_TARGET_NOTE =
-  "target picks the object: project; item (itemId/itemName/itemIndex: any project item, including comps, footage and folders); " +
-  "comp; layer; property (layer + path); footageSource (an item's interpretation: alpha, frame rate, fields, loop); " +
-  "renderQueue; renderQueueItem (rqIndex); outputModule (rqIndex, omIndex); viewer; app (read only).";
+const OBJECT_TARGET_NOTE = "";
 
 const objectTarget = {
   target: z
@@ -1698,17 +1381,10 @@ const objectTarget = {
   omIndex: z.number().int().positive().optional().describe("Output module index (default 1)."),
 };
 
-const REFERENCE_NOTE =
-  "Values and arguments may refer to objects: {\"$item\": id or name}, {\"$comp\": id or name}, {\"$layer\": id, name or {layerIndex}}, " +
-  "{\"$property\": path} (on the target layer), {\"$file\": path}, {\"$folder\": path}, {\"$enum\": \"BlendingMode.SCREEN\"}, " +
-  "{\"$marker\": {comment, duration}}, {\"$ease\": {speed, influence}}.";
+const REFERENCE_NOTE = "";
 
 bridgeTool("get-attributes", {
-  title: "Get object attributes",
-  description:
-    "Read every attribute of an After Effects object, and list its methods: e.g. a layer's switches, timing, blending mode, track matte, quality " +
-    "and label; a composition's size, frame rate, duration, background color, motion blur and renderer; footage interpretation; Render Queue " +
-    `settings; project settings. Enum values are shown as names (BlendingMode.SCREEN). ${OBJECT_TARGET_NOTE}`,
+  description: "Read all attributes (enums by name) and methods of an AE object.",
   inputSchema: {
     ...objectTarget,
     names: z.array(z.string()).optional().describe("Only these attributes."),
@@ -1719,13 +1395,7 @@ bridgeTool("get-attributes", {
 });
 
 bridgeTool("set-attributes", {
-  title: "Set object attributes",
-  description:
-    "Set attributes on any After Effects object, the same settings a person changes in panels and dialogs. Examples: layer " +
-    "{ blendingMode: 'SCREEN', shy: true, motionBlur: true, threeDLayer: true, inPoint: 1, outPoint: 4, stretch: 50, label: 9, parent: {\"$layer\": \"Null 1\"} }; " +
-    "comp { width: 1080, height: 1920, duration: 15, frameRate: 30, bgColor: [0,0,0], workAreaStart: 0, motionBlur: true }; " +
-    "footageSource { conformFrameRate: 24, loop: 3, alphaMode: 'PREMULTIPLIED' }; item { name: 'Logo', label: 3, parentFolder: {\"$item\": \"Assets\"} }. " +
-    `Enum attributes take names. Returns before/after for each. ${REFERENCE_NOTE} ${OBJECT_TARGET_NOTE}`,
+  description: "Set attributes on any AE object, e.g. layer {blendingMode:'SCREEN', threeDLayer:true, inPoint:1, parent:{$layer:'Null 1'}}, comp {width, frameRate, bgColor}, footageSource {conformFrameRate, alphaMode}. Returns before/after.",
   inputSchema: {
     ...objectTarget,
     attributes: z.record(z.any()).describe("Attribute names and new values."),
@@ -1737,14 +1407,7 @@ bridgeTool("set-attributes", {
 server.registerTool(
   "call-method",
   {
-    title: "Call object method",
-    description:
-      "Call a method of an After Effects object, for actions with no dedicated tool. Examples: item replace({\"$file\": path}) or " +
-      "replaceWithSolid(...), comp duplicate(), layer replaceSource({\"$item\": id}, true), layer applyPreset({\"$file\": path}), " +
-      "property addToMotionGraphicsTemplate({\"$comp\": id}), comp exportAsMotionGraphicsTemplate(true, path), project reduceProject([{\"$item\": id}]), " +
-      "project removeUnusedFootage(), project consolidateFootage(), renderQueueItem duplicate(), outputModule applyTemplate('H.264 - Match Render Settings'), " +
-      "renderQueueItem remove(), renderQueue queueInAME(true). get-attributes lists the methods of any object. " +
-      `${REFERENCE_NOTE} ${OBJECT_TARGET_NOTE}`,
+    description: "Call a method on an AE object (get-attributes lists methods), e.g. item replace, comp duplicate, layer replaceSource, property addToMotionGraphicsTemplate, project reduceProject, outputModule applyTemplate, renderQueue queueInAME.",
     inputSchema: {
       ...objectTarget,
       method: z.string().describe("Method name."),
@@ -1758,10 +1421,7 @@ server.registerTool(
 );
 
 bridgeTool("add-layer", {
-  title: "Add layer",
-  description:
-    "Add any kind of layer: null, camera, light, text, boxText (paragraph text), shape, solid, adjustment, or a project item (footage or precomp). " +
-    "Optionally name it, place it, make it 3D, parent it, set its start time and stack it above or below another layer. " + COMP_NOTE,
+  description: "Add a layer: null, camera, light, text, boxText, shape, solid, adjustment, or a project item.",
   inputSchema: {
     ...compTarget,
     type: z.enum(["null", "camera", "light", "text", "boxText", "shape", "solid", "adjustment", "item"]),
@@ -1787,10 +1447,7 @@ bridgeTool("add-layer", {
 });
 
 bridgeTool("set-selection", {
-  title: "Set selection",
-  description:
-    "Do what a person does before using a menu command: open a composition in the viewer, move the playhead, set the work area, " +
-    "select layers, properties and keyframes, or select project items. Pairs with run-menu-command. " + COMP_NOTE,
+  description: "Open comp in viewer, move playhead, set work area, select layers/properties/keys/project items (for run-menu-command).",
   inputSchema: {
     ...compTarget,
     layers: z.array(z.union([z.number().int().positive(), z.string()])).optional().describe("Select these layers (IDs or names); others are deselected."),
@@ -1817,8 +1474,7 @@ bridgeTool("set-selection", {
 });
 
 bridgeTool("list-fonts", {
-  title: "List fonts",
-  description: "List installed fonts with the PostScript names Source Text needs. Filter with search. After Effects 24+.",
+  description: "Installed fonts (PostScript names for Source Text). AE 24+.",
   inputSchema: {
     search: z.string().optional().describe("Match family, style or PostScript name, e.g. 'Montserrat Bold'."),
     limit: z.number().int().positive().max(5000).optional().describe("Maximum fonts returned (default 200)."),
@@ -1828,30 +1484,545 @@ bridgeTool("list-fonts", {
 });
 
 bridgeTool("get-render-queue", {
-  title: "Get Render Queue",
-  description:
-    "List Render Queue items with status, time span, output files and available templates. Change them with set-attributes or call-method " +
-    "(targets renderQueueItem and outputModule).",
+  description: "Render Queue items, status, outputs, templates.",
   inputSchema: {},
   command: "getRenderQueue",
   readOnly: true,
 });
 
 // ---------------------------------------------------------------------------
+// Seeing: previews, contact sheets, grids, screenshots
+// ---------------------------------------------------------------------------
+
+type ImageContent = { type: "image"; data: string; mimeType: string };
+
+interface RenderedFrames {
+  compWidth: number;
+  compHeight: number;
+  frameRate: number;
+  frames: Array<{ time: number; outputPath: string }>;
+}
+
+/** Render comp frames to PNG in the bridge folder and decode them. Files are removed afterwards. */
+async function renderAndDecode(
+  args: Record<string, unknown>,
+  times: Array<number | undefined>,
+  maxWidth: number,
+  extra?: ToolExtra,
+): Promise<{ info: RenderedFrames; images: Rgba[] }> {
+  ensureBridgeDir();
+  const frames = times.map((time) => ({ time, outputPath: path.join(BRIDGE_DIR, `frame-${randomUUID()}.png`) }));
+  try {
+    const result = await sendCommand("renderFrames", { ...args, frames, maxWidth }, {
+      timeoutMs: 60_000 + frames.length * 10_000,
+      onProgress: progressReporter("renderFrames", extra),
+    });
+    if (result.isError) {
+      throw new BridgeError(String((result.data as { message?: string }).message ?? "Rendering failed."));
+    }
+    const info = result.data as unknown as RenderedFrames;
+    const images: Rgba[] = [];
+    for (const frame of info.frames) {
+      images.push(decodePng(await waitForPng(frame.outputPath, 30_000)));
+    }
+    return { info, images };
+  } finally {
+    for (const frame of frames) {
+      fs.rm(frame.outputPath, { force: true }, () => {});
+    }
+  }
+}
+
+function pngContent(image: Rgba): ImageContent {
+  return { type: "image", data: encodePng(image).toString("base64"), mimeType: "image/png" };
+}
+
+function frameTimes(args: { times?: number[]; range?: { start: number; end: number; count: number } }): Array<number | undefined> {
+  if (args.range) {
+    const { start, end, count } = args.range;
+    return Array.from({ length: count }, (_, i) => (count === 1 ? start : start + ((end - start) * i) / (count - 1)));
+  }
+  return args.times?.length ? args.times : [undefined];
+}
+
+server.registerTool(
+  "preview",
+  {
+    description:
+      "See the comp: renders frames (default: current frame). Several frames come back as one labelled contact sheet. " +
+      "grid overlays comp-pixel coordinates; markers draws crosses at comp points; isolateLayers shows only those layers.",
+    inputSchema: {
+      ...compTarget,
+      times: z.array(z.number().min(0)).max(16).optional().describe("Seconds"),
+      range: z.object({ start: z.number().min(0), end: z.number().min(0), count: z.number().int().min(1).max(16) }).optional(),
+      maxWidth: z.number().int().min(160).max(1920).optional().describe("Image width (default 960; sheet 1280)"),
+      grid: z.union([z.boolean(), z.number().positive()]).optional().describe("true or spacing in comp px (100)"),
+      markers: z.array(z.array(z.number()).length(2)).optional().describe("Comp points to mark"),
+      isolateLayers: z.array(z.union([z.number(), z.string()])).optional().describe("Layer IDs or names"),
+      sheet: z.boolean().optional().describe("Combine frames (default true)"),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const times = frameTimes(args);
+      const asSheet = times.length > 1 && args.sheet !== false;
+      const columns = asSheet ? Math.ceil(Math.sqrt(times.length)) : 1;
+      const frameWidth = asSheet ? Math.floor((args.maxWidth ?? 1280) / columns) : args.maxWidth ?? 960;
+      const { times: _t, range: _r, maxWidth: _m, grid, markers, sheet: _s, ...rest } = args;
+      const { info, images } = await renderAndDecode(rest, times, frameWidth, extra as ToolExtra);
+      const prepared = images.map((image) => {
+        const resized = resizeToWidth(image, frameWidth);
+        const scale = info.compWidth / resized.width;
+        if (grid) drawGrid(resized, typeof grid === "number" ? grid : 100, scale);
+        if (markers?.length) drawMarkers(resized, markers as Array<[number, number]>, scale);
+        return resized;
+      });
+      const scale = info.compWidth / prepared[0].width;
+      const summary = {
+        comp: { width: info.compWidth, height: info.compHeight, fps: info.frameRate },
+        times: info.frames.map((f) => f.time),
+        scale,
+        note: scale !== 1 ? `comp px = image px x ${Math.round(scale * 1000) / 1000}` : undefined,
+      };
+      if (asSheet) {
+        const sheetImage = contactSheet(
+          prepared.map((image, i) => ({ image, label: `${(Math.round(info.frames[i].time * 100) / 100).toString()}s` })),
+          columns,
+        );
+        return { content: [pngContent(sheetImage), { type: "text", text: JSON.stringify(compact(summary)) }] };
+      }
+      return {
+        content: [...prepared.map(pngContent), { type: "text", text: JSON.stringify(compact(summary)) }],
+      };
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+const SCREENSHOT_PS = `
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class W {
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+}
+"@
+$p = Get-Process -Name AfterFX -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($MODE -eq 'screen' -or -not $p) {
+  if ($MODE -ne 'screen' -and -not $p) { Write-Error 'After Effects is not running.'; exit 2 }
+  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+  $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $g.Dispose()
+} else {
+  if ([W]::IsIconic($p.MainWindowHandle)) { Write-Error 'After Effects is minimized.'; exit 3 }
+  $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
+  $bmp = New-Object System.Drawing.Bitmap ($r.Rt - $r.L), ($r.B - $r.T)
+  $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
+  $ok = [W]::PrintWindow($p.MainWindowHandle, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
+  if (-not $ok) { $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size); $g.Dispose() }
+}
+$w = [Math]::Min($MAXW, $bmp.Width); $h = [int]($bmp.Height * $w / $bmp.Width)
+$out = New-Object System.Drawing.Bitmap $w, $h
+$g = [System.Drawing.Graphics]::FromImage($out); $g.InterpolationMode = 'HighQualityBicubic'; $g.DrawImage($bmp, 0, 0, $w, $h); $g.Dispose()
+$enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+$ps = New-Object System.Drawing.Imaging.EncoderParameters 1
+$ps.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, [long]72)
+$out.Save($OUT, $enc, $ps)
+`;
+
+function runFile(command: string, args: string[], timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { timeout: timeoutMs, windowsHide: true }, (error, _stdout, stderr) =>
+      error ? reject(new BridgeError((stderr || error.message).trim().split("\n")[0])) : resolve(),
+    );
+  });
+}
+
+server.registerTool(
+  "screenshot",
+  {
+    description:
+      "Screenshot of the After Effects window (panels, timeline, viewer) or the whole screen, as JPEG. Read-only; never clicks.",
+    inputSchema: {
+      area: z.enum(["window", "screen"]).optional().describe("Default window"),
+      maxWidth: z.number().int().min(320).max(2560).optional().describe("Default 1280"),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async ({ area, maxWidth }) => {
+    const out = path.join(os.tmpdir(), `ae-mcp-shot-${randomUUID()}.jpg`);
+    const width = maxWidth ?? 1280;
+    try {
+      if (process.platform === "win32") {
+        const script =
+          `$MODE='${area ?? "window"}'; $MAXW=${width}; $OUT='${out.replace(/'/g, "''")}';\n` +
+          "Add-Type -AssemblyName System.Windows.Forms\n" +
+          SCREENSHOT_PS;
+        const encoded = Buffer.from(script, "utf16le").toString("base64");
+        await runFile("powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], 30_000);
+      } else if (process.platform === "darwin") {
+        await runFile("screencapture", ["-x", "-t", "jpg", out], 30_000);
+        await runFile("sips", ["-Z", String(width), out], 30_000);
+      } else {
+        throw new BridgeError("Screenshots are supported on Windows and macOS.");
+      }
+      const data = fs.readFileSync(out);
+      return { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/jpeg" }] };
+    } catch (error) {
+      return errorResult(error);
+    } finally {
+      fs.rm(out, { force: true }, () => {});
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Comp settings and 3D
+// ---------------------------------------------------------------------------
+
+bridgeTool("set-comp-settings", {
+  description:
+    "Change composition settings: name, size (content stays centred unless anchor:'topLeft'), pixel aspect, frame rate, duration, " +
+    "background, work area, start timecode, renderer (classic|advanced|cinema4d), motion blur (shutter angle/phase, samples), resolution.",
+  inputSchema: {
+    ...compTarget,
+    name: z.string().optional(),
+    width: z.number().int().min(4).max(30000).optional(),
+    height: z.number().int().min(4).max(30000).optional(),
+    anchor: z.enum(["center", "topLeft"]).optional(),
+    pixelAspect: z.number().positive().optional(),
+    frameRate: z.number().positive().optional(),
+    duration: z.number().positive().optional(),
+    bgColor: rgb01.optional(),
+    workAreaStart: z.number().min(0).optional(),
+    workAreaDuration: z.number().positive().optional(),
+    displayStartTime: z.number().optional(),
+    renderer: z.string().optional(),
+    motionBlur: z.boolean().optional(),
+    shutterAngle: z.number().min(0).max(720).optional(),
+    shutterPhase: z.number().min(-360).max(360).optional(),
+    motionBlurSamplesPerFrame: z.number().int().min(2).max(64).optional(),
+    motionBlurAdaptiveSampleLimit: z.number().int().min(16).max(256).optional(),
+    frameBlending: z.boolean().optional(),
+    resolutionFactor: z.union([z.number().int().min(1).max(8), z.array(z.number().int()).length(2)]).optional(),
+    preserveNestedFrameRate: z.boolean().optional(),
+    preserveNestedResolution: z.boolean().optional(),
+    hideShyLayers: z.boolean().optional(),
+  },
+  command: "setCompSettings",
+  idempotent: true,
+});
+
+const layerRefs = z.union([z.literal("all"), z.array(z.union([z.number(), z.string()]))]);
+
+bridgeTool("setup-3d", {
+  description:
+    "3D in one call: renderer, make layers 3D, shadow casters, a camera (focal length, depth of field, focus on a layer), " +
+    "a camera move (orbit, dolly, pushIn, truck, pedestal) and lights. Anything else: set-property / set-attributes.",
+  inputSchema: {
+    ...compTarget,
+    renderer: z.string().optional().describe("classic | advanced | cinema4d"),
+    make3d: layerRefs.optional(),
+    castShadows: layerRefs.optional(),
+    camera: z
+      .object({
+        name: z.string().optional(),
+        focalLength: z.number().positive().optional().describe("mm (default 50)"),
+        zoom: z.number().positive().optional(),
+        position: vector.optional(),
+        pointOfInterest: vector.optional(),
+        oneNode: z.boolean().optional(),
+        orientation: vector.optional(),
+        depthOfField: z.boolean().optional(),
+        focusLayer: z.union([z.number(), z.string()]).optional().describe("Keep this layer in focus"),
+        focusDistance: z.number().optional(),
+        aperture: z.number().optional(),
+        blurLevel: z.number().optional(),
+      })
+      .optional(),
+    cameraMove: z
+      .object({
+        type: z.enum(["orbit", "dolly", "pushIn", "truck", "pedestal"]),
+        amount: z.number().optional().describe("Degrees (orbit) or pixels"),
+        startTime: z.number().optional(),
+        duration: z.number().positive().optional(),
+        ease: z.boolean().optional(),
+        cameraLayer: z.union([z.number(), z.string()]).optional(),
+      })
+      .optional(),
+    lights: z
+      .array(
+        z.object({
+          type: z.enum(["PARALLEL", "SPOT", "POINT", "AMBIENT", "ENVIRONMENT"]).optional(),
+          name: z.string().optional(),
+          color: rgb01.optional(),
+          intensity: z.number().optional(),
+          position: vector.optional(),
+          pointOfInterest: vector.optional(),
+          coneAngle: z.number().optional(),
+          coneFeather: z.number().optional(),
+          castsShadows: z.boolean().optional(),
+          shadowDarkness: z.number().optional(),
+          shadowDiffusion: z.number().optional(),
+        }),
+      )
+      .optional(),
+  },
+  command: "setup3d",
+});
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+server.registerTool(
+  "expression",
+  {
+    description:
+      "Write expressions: a preset (wiggle, loop, bounce, spin, oscillate, follow, lookAt, link, typewriter, counter, audio, random, smooth) " +
+      "or your own source. test:true evaluates at times and reports values/errors without keeping it. 'audio' needs Convert Audio to Keyframes first.",
+    inputSchema: {
+      ...compTarget,
+      ...layerTarget,
+      path: propertyPath,
+      preset: z.enum(EXPRESSION_PRESETS).optional(),
+      params: z.record(z.any()).optional().describe("Preset options, e.g. {frequency, amplitude}, {layer, delayFrames}"),
+      expression: z.string().optional().describe("Source (instead of a preset)"),
+      test: z.boolean().optional(),
+      times: z.array(z.number()).max(50).optional().describe("Sample times"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async ({ preset, params, expression, test, times, ...target }, extra) => {
+    try {
+      const source = expression ?? (preset ? expressionPreset(preset, params ?? {}) : undefined);
+      if (source === undefined) throw new BridgeError("Give a preset or an expression.");
+      if (test) {
+        return await callBridge("testExpression", { ...target, expression: source, times }, extra as ToolExtra);
+      }
+      const set = await sendCommand("setProperty", { ...target, expression: source }, { onProgress: progressReporter("setProperty", extra as ToolExtra) });
+      const data = { ...(set.data as object), expressionSource: source };
+      if (set.isError || !times?.length) return textResult(data, set.isError);
+      const sampled = await sendCommand("testExpression", { ...target, expression: source, times, keep: true });
+      return textResult({ ...data, samples: (sampled.data as { samples?: unknown }).samples }, set.isError);
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Drawing and rotoscoping
+// ---------------------------------------------------------------------------
+
+const point2 = z.array(z.number()).length(2);
+
+bridgeTool("draw", {
+  description:
+    "Draw on a shape layer in comp pixels (matches preview images): paths (points, smooth curves, closed), lines, rects, ellipses, stars, polygons " +
+    "with fill/stroke. writeOn animates the drawing. Without a layer a new 'Drawing' layer is made.",
+  inputSchema: {
+    ...compTarget,
+    ...layerTarget,
+    name: z.string().optional(),
+    startTime: z.number().optional(),
+    shapes: z
+      .array(
+        z.object({
+          type: z.enum(["path", "line", "rect", "ellipse", "star", "polygon"]).optional(),
+          name: z.string().optional(),
+          points: z.union([z.array(point2), z.number()]).optional().describe("Path points, or star/polygon point count"),
+          smooth: z.boolean().optional(),
+          closed: z.boolean().optional(),
+          center: point2.optional(),
+          size: point2.optional(),
+          radius: z.number().optional(),
+          innerRadius: z.number().optional(),
+          roundness: z.number().optional(),
+          rotation: z.number().optional(),
+          fill: rgb01.nullable().optional(),
+          fillOpacity: z.number().optional(),
+          stroke: rgb01.nullable().optional(),
+          strokeWidth: z.number().optional(),
+          strokeOpacity: z.number().optional(),
+          lineCap: z.enum(["butt", "round", "projecting"]).optional(),
+          lineJoin: z.enum(["miter", "round", "bevel"]).optional(),
+        }),
+      )
+      .min(1),
+    writeOn: z.union([z.boolean(), z.object({ startTime: z.number().optional(), duration: z.number().optional(), ease: z.boolean().optional() })]).optional(),
+  },
+  command: "drawShapes",
+});
+
+bridgeTool("roto-mask", {
+  description:
+    "Rotoscope with masks: keyframe a mask outline from points in comp pixels (from preview with grid), converted to the layer's space. " +
+    "Keep the same point count and start point on every key. Sets mode, feather, expansion, inversion.",
+  inputSchema: {
+    ...compTarget,
+    ...layerTarget,
+    maskName: z.string().optional().describe("Existing or new mask"),
+    maskIndex: z.number().int().optional(),
+    keyframes: z.array(z.object({ time: z.number().optional(), points: z.array(point2).min(3), smooth: z.boolean().optional() })).min(1),
+    smooth: z.boolean().optional().describe("Curved outline (default true)"),
+    space: z.enum(["comp", "layer"]).optional(),
+    mode: z.enum(["add", "subtract", "intersect", "lighten", "darken", "difference", "none"]).optional(),
+    feather: z.union([z.number(), point2]).optional(),
+    expansion: z.number().optional(),
+    opacity: z.number().optional(),
+    inverted: z.boolean().optional(),
+    replaceKeyframes: z.boolean().optional(),
+    keyframeSingle: z.boolean().optional().describe("Keyframe even a single shape"),
+  },
+  command: "rotoMask",
+});
+
+// ---------------------------------------------------------------------------
+// Motion tracking
+// ---------------------------------------------------------------------------
+
+server.registerTool(
+  "track",
+  {
+    description:
+      "Track points (comp pixels, e.g. from preview with grid) through frames and apply the motion: null per point, transform " +
+      "(2 points: position+rotation+scale), property (e.g. a layer's position), mask (move a mask: roto), cornerPin (4 points: screen replacement), " +
+      "or none. Returns confidence and a check image. For stabilizing or 3D camera solves, apply-effect Warp Stabilizer / 3D Camera Tracker.",
+    inputSchema: {
+      ...compTarget,
+      points: z.array(point2).min(1).max(8),
+      startTime: z.number().optional().describe("Default: playhead"),
+      endTime: z.number().optional().describe("Default: work area end; earlier than start = backwards"),
+      stepFrames: z.number().int().min(1).max(10).optional(),
+      patchSize: z.number().min(8).max(200).optional().describe("Feature size in comp px (default 24)"),
+      searchRadius: z.number().min(4).max(400).optional().describe("Max movement per step in comp px (default 48)"),
+      minConfidence: z.number().min(0).max(1).optional(),
+      isolateLayers: z.array(z.union([z.number(), z.string()])).optional().describe("Track only these layers' pixels"),
+      maxWidth: z.number().int().min(320).max(3840).optional().describe("Analysis width (default 1280)"),
+      apply: z
+        .object({
+          mode: z.enum(["null", "transform", "property", "mask", "cornerPin", "none"]),
+          layerId: z.number().optional(),
+          layerName: z.string().optional(),
+          path: propertyPath.optional(),
+          relative: z.boolean().optional().describe("property: add movement to the current value"),
+          maskIndex: z.number().optional(),
+          maskName: z.string().optional(),
+          name: z.string().optional(),
+        })
+        .optional()
+        .describe("Default {mode:'null'}"),
+      includeSamples: z.boolean().optional(),
+      checkImage: z.boolean().optional().describe("Default true"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const compArgs = { compId: args.compId, compName: args.compName, compIndex: args.compIndex };
+      const attrs = await sendCommand("getAttributes", {
+        ...compArgs,
+        target: "comp",
+        names: ["frameRate", "duration", "time", "workAreaStart", "workAreaDuration", "width"],
+        includeMethods: false,
+      });
+      if (attrs.isError) return textResult(attrs.data, true);
+      const c = (attrs.data as { attributes: Record<string, number> }).attributes;
+      const fd = 1 / c.frameRate;
+      const start = args.startTime ?? c.time;
+      const workEnd = c.workAreaStart + c.workAreaDuration;
+      const end = args.endTime ?? (workEnd > start + fd ? workEnd - fd : c.duration - fd);
+      const step = (args.stepFrames ?? 1) * fd * (end < start ? -1 : 1);
+      const count = Math.floor(Math.abs(end - start) / Math.abs(step) + 1e-6) + 1;
+      if (count < 2) throw new BridgeError("The time range covers less than two frames.");
+      if (count > 900) throw new BridgeError(`That is ${count} frames; track a shorter range or raise stepFrames.`);
+      const times = Array.from({ length: count }, (_, i) => Math.round((start + i * step) / fd) * fd);
+
+      const { info, images } = await renderAndDecode(
+        { ...compArgs, isolateLayers: args.isolateLayers },
+        times,
+        args.maxWidth ?? 1280,
+        extra as ToolExtra,
+      );
+      const scale = info.compWidth / images[0].width;
+      const gray: GrayFrame[] = images.map((im) => ({ width: im.width, height: im.height, data: toGray(im) }));
+      const starts = args.points.map(([x, y]) => [x / scale, y / scale] as [number, number]);
+      const samples = trackPoints(gray, starts, {
+        patchRadius: Math.max(4, Math.round((args.patchSize ?? 24) / 2 / scale)),
+        searchRadius: Math.max(4, Math.round((args.searchRadius ?? 48) / scale)),
+        minConfidence: args.minConfidence ?? 0.6,
+      });
+      const tracks = samples.map((list, i) => ({
+        name: args.apply?.name && samples.length === 1 ? args.apply.name : `Track Point ${i + 1}`,
+        samples: list.map((s, f) => [info.frames[f].time, s.x * scale, s.y * scale]),
+      }));
+      const stats = samples.map((list, i) => {
+        const conf = list.slice(1).map((s) => s.confidence);
+        const lost = list.map((s, f) => (s.lost ? info.frames[f].time : null)).filter((t): t is number => t !== null);
+        return {
+          point: i + 1,
+          start: args.points[i],
+          end: [list[list.length - 1].x * scale, list[list.length - 1].y * scale],
+          meanConfidence: conf.reduce((a, b) => a + b, 0) / Math.max(1, conf.length),
+          minConfidence: Math.min(...conf),
+          lostFrames: lost.length,
+          firstLostAt: lost[0],
+        };
+      });
+
+      const mode = args.apply?.mode ?? "null";
+      let applied: unknown;
+      if (mode !== "none") {
+        const { mode: _m, ...applyRest } = args.apply ?? { mode: "null" };
+        const res = await sendCommand("applyTrack", { ...compArgs, ...applyRest, mode, tracks });
+        if (res.isError) return textResult({ status: "error", stats, applyError: res.data }, true);
+        applied = res.data;
+      }
+
+      const content: CallToolResult["content"] = [];
+      if (args.checkImage !== false) {
+        const picks = Array.from(new Set([0, Math.floor((images.length - 1) / 3), Math.floor((2 * (images.length - 1)) / 3), images.length - 1]));
+        const frames = picks.map((f) => {
+          const small = resizeToWidth(images[f], 480);
+          const s2 = info.compWidth / small.width;
+          drawMarkers(small, samples.map((list) => [list[f].x * scale, list[f].y * scale] as [number, number]), s2);
+          return { image: small, label: `${Math.round(info.frames[f].time * 100) / 100}s` };
+        });
+        content.push(pngContent(contactSheet(frames, 2)));
+      }
+      const summary = {
+        status: stats.some((s) => s.lostFrames > 0) ? "partial" : "success",
+        frames: images.length,
+        from: times[0],
+        to: times[times.length - 1],
+        stats,
+        applied,
+        samples: args.includeSamples ? tracks : undefined,
+        note: stats.some((s) => s.lostFrames > 0)
+          ? "Some frames fell below minConfidence (kept on predicted motion). Try a bigger patchSize, a distinctive feature, or track that section separately."
+          : undefined,
+      };
+      content.push({ type: "text", text: JSON.stringify(compact(summary)) });
+      return { content };
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Diagnostics and scripting
 // ---------------------------------------------------------------------------
 
-bridgeTool("run-bridge-test", {
-  title: "Bridge test",
-  description: `End-to-end test: applies a Gaussian Blur and a drop shadow to a layer (layer 1 if none is given). ${COMP_NOTE}`,
-  inputSchema: { ...compTarget, ...layerTarget },
-  command: "bridgeTestEffects",
-  mapArgs: (args) => ({ layerIndex: 1, ...args }),
-});
 
 if (RAW_SCRIPTS_ENABLED) {
   bridgeTool("execute-script", {
-    title: "Execute ExtendScript",
     description:
       "Run arbitrary ExtendScript (ES3 JavaScript) in After Effects as the body of a function; `return` a JSON-serializable value. " +
       "Runs as one undo step. Use only when no dedicated tool fits. Needs 'Allow raw ExtendScript' ticked in the bridge panel.",

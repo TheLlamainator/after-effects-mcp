@@ -26,12 +26,8 @@ test("every command the server sends exists in the bridge", () => {
   const sent = new Set([
     ...[...serverSource.matchAll(/command: "(\w+)"/g)].map((m) => m[1]),
     ...[...serverSource.matchAll(/sendCommand\("(\w+)"/g)].map((m) => m[1]),
+    ...[...serverSource.matchAll(/callBridge\("(\w+)"/g)].map((m) => m[1]),
   ]);
-  const runScript = serverSource.match(/const RUN_SCRIPT_COMMANDS = \[([\s\S]*?)\]/);
-  assert.ok(runScript);
-  for (const m of runScript[1].matchAll(/"(\w+)"/g)) {
-    sent.add(m[1]);
-  }
   const batch = serverSource.match(/const BATCH_COMMANDS = \[([\s\S]*?)\]/);
   assert.ok(batch);
   for (const m of batch[1].matchAll(/"(\w+)"/g)) {

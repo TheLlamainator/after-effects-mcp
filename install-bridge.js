@@ -10,6 +10,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
 const SCRIPT_NAME = 'mcp-bridge-auto.jsx';
+const STARTUP_NAME = 'mcp-bridge-startup.jsx';
+const wantSystem = process.argv.includes('--system');
 const sourceScript = path.join(__dirname, 'build', 'scripts', SCRIPT_NAME);
 
 function childDirs(parent, prefix = '') {
@@ -50,25 +52,38 @@ function userScriptRoots() {
     .map((versionDir) => path.join(versionDir, 'Scripts'));
 }
 
-function collectDestinations() {
+// A startup copy runs the bridge without a panel as soon as After Effects starts.
+function makeStartupCopy() {
+  const source = fs.readFileSync(sourceScript, 'utf8').replace(/^\uFEFF/, '');
+  const target = path.join(path.dirname(sourceScript), STARTUP_NAME);
+  fs.writeFileSync(target, '\uFEFF// Starts the MCP bridge without a panel when After Effects launches.\r\nvar AE_MCP_HEADLESS = true;\r\n' + source);
+  return target;
+}
+
+function collectDestinations(startupScript) {
   const destinations = [];
   for (const install of findInstalls()) {
     const scripts = isMac ? path.join(install, 'Scripts') : path.join(install, 'Support Files', 'Scripts');
-    destinations.push(path.join(scripts, 'ScriptUI Panels', SCRIPT_NAME));
+    destinations.push({ source: sourceScript, target: path.join(scripts, 'ScriptUI Panels', SCRIPT_NAME), system: true });
+    if (wantSystem) {
+      destinations.push({ source: startupScript, target: path.join(scripts, 'Startup', STARTUP_NAME), system: true });
+    }
   }
   for (const scripts of userScriptRoots()) {
-    destinations.push(path.join(scripts, SCRIPT_NAME));
-    destinations.push(path.join(scripts, 'ScriptUI Panels', SCRIPT_NAME));
+    destinations.push({ source: sourceScript, target: path.join(scripts, SCRIPT_NAME) });
+    destinations.push({ source: sourceScript, target: path.join(scripts, 'ScriptUI Panels', SCRIPT_NAME) });
+    destinations.push({ source: startupScript, target: path.join(scripts, 'Startup', STARTUP_NAME) });
   }
-  return [...new Set(destinations)];
+  const seen = new Set();
+  return destinations.filter((d) => !seen.has(d.target) && seen.add(d.target));
 }
 
-function copyDirect(destination) {
+function copyDirect(source, destination) {
   fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.copyFileSync(sourceScript, destination);
+  fs.copyFileSync(source, destination);
 }
 
-function copyElevated(destination) {
+function copyElevated(sourceScript, destination) {
   if (isMac) {
     execFileSync('sudo', ['mkdir', '-p', path.dirname(destination)], { stdio: 'inherit' });
     execFileSync('sudo', ['cp', sourceScript, destination], { stdio: 'inherit' });
@@ -91,8 +106,9 @@ function printNextSteps() {
   console.log('1. Open After Effects');
   console.log(`2. ${isMac ? 'After Effects > Settings' : 'Edit > Preferences'} > Scripting & Expressions:`);
   console.log('   enable "Allow Scripts to Write Files and Access Network"');
-  console.log('3. Restart After Effects');
-  console.log(`4. Open the bridge panel: Window > ${SCRIPT_NAME}`);
+  console.log('3. Restart After Effects. The bridge starts by itself (Startup script); no panel or clicks needed.');
+  console.log(`   Optional: Window > ${SCRIPT_NAME} shows a dockable log panel.`);
+  console.log('   If the bridge does not answer without the panel, run: npm run install-bridge -- --system');
 }
 
 function main() {
@@ -101,7 +117,7 @@ function main() {
     process.exit(1);
   }
 
-  const destinations = collectDestinations();
+  const destinations = collectDestinations(makeStartupCopy());
   if (destinations.length === 0) {
     console.error('Could not find an After Effects installation or user script folder.');
     console.error(`Copy ${sourceScript} into your After Effects "Scripts/ScriptUI Panels" folder manually.`);
@@ -110,18 +126,17 @@ function main() {
 
   const installed = [];
   const failed = [];
-  for (const destination of destinations) {
+  for (const { source, target: destination, system } of destinations) {
     try {
       try {
-        copyDirect(destination);
+        copyDirect(source, destination);
       } catch (error) {
         const needsAdmin = error && (error.code === 'EACCES' || error.code === 'EPERM');
-        const isSystemFolder = isMac ? destination.startsWith('/Applications') : /program files/i.test(destination);
-        // Only escalate for the application folder, and only if no user folder is available.
-        if (!needsAdmin || !isSystemFolder || userScriptRoots().length > 0) {
+        // Escalate for the application folder only with --system, or when no user folder exists.
+        if (!needsAdmin || !system || (!wantSystem && userScriptRoots().length > 0)) {
           throw error;
         }
-        copyElevated(destination);
+        copyElevated(source, destination);
       }
       installed.push(destination);
     } catch (error) {

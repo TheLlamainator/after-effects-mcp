@@ -14,7 +14,11 @@ Control Adobe After Effects from an AI assistant through MCP. A small bridge pan
 - **Do what a person can do.** Read and change the settings of any object (layers, compositions, footage, project, Render Queue), call After Effects' own functions, add any kind of layer, select things and run any menu command.
 - **Reach anything on a layer.** Read a layer's full property tree and set any property by path: transform, effects, masks, text, shape contents, layer styles, 3D and material options.
 - **Full keyframe control.** Keyframes with easing, interpolation, spatial tangents and roving; edit, delete or retime existing keys.
-- **Sees its own work.** Renders frames as images, and previews a change (before/after) without keeping it.
+- **Sees its own work.** Renders the current frame or a contact sheet of many frames, with a labelled coordinate grid and point markers; screenshots the After Effects window; previews a change (before/after) without keeping it.
+- **Tracks, rotoscopes and draws.** Tracks points through footage and applies the motion to nulls, layers, masks or a corner pin; animates roto masks; draws shapes, paths and write-on strokes.
+- **3D and expressions.** Cameras, camera moves, lights, depth of field and renderers in one call; expression presets (wiggle, loop, follow, look-at, counters, typewriter and more) or your own, with a test run that reports errors.
+- **Runs on its own.** The bridge starts with After Effects and runs commands without any clicks.
+- **Light on tokens.** Short tool descriptions with shared notes sent once, and compact results.
 - **One undo step per change.** Every command appears in Edit > Undo as `MCP: <command>`.
 - **Reliable.** Each tool waits for its own result; no polling for results, no mixed-up replies.
 - **Reusable motion.** Copy animation between layers or save it to a library and apply it later.
@@ -45,11 +49,13 @@ npm install
 npm run install-bridge
 ```
 
-It copies the panel into your per-user After Effects script folders for every installed version, so no admin rights are needed.
+It copies the bridge into your per-user After Effects script folders for every installed version, so no admin rights are needed. A copy goes into `Scripts/Startup` so the bridge starts by itself whenever After Effects launches.
 
 3. Add the server to your MCP client (see below).
 
-4. Restart After Effects, then open **Window > mcp-bridge-auto.jsx**. Keep the panel open with **Auto-run commands** ticked while you work.
+4. Restart After Effects. The bridge is running; commands are carried out automatically with nothing to click. **Window > mcp-bridge-auto.jsx** opens an optional dockable panel with a log.
+
+   If the assistant reports that After Effects did not pick up a command and the panel is not open, your After Effects version may ignore the per-user Startup folder. Run `npm run install-bridge -- --system` (asks for admin rights once) to put the startup script in the application's own Startup folder, or keep the panel docked in your workspace.
 
 5. Ask your assistant to run `check-bridge`. It should report the bridge and After Effects versions.
 
@@ -137,9 +143,7 @@ Start with `describe-comp` to get an overview, or `get-selection` when you mean 
 | `get-project-info` | Project path, unsaved state, items with IDs |
 | `list-compositions` | All compositions with ID, size, duration, frame rate |
 | `describe-comp` | One-call overview: every layer with type, parent, timing, switches, effects, animated properties and expressions |
-| `get-layers` | Detailed layer list for a composition |
 | `get-selection` | Active comp, playhead, selected layers, properties and keyframes |
-| `get-layer-clip-frames` | A layer's in/out points in frames |
 
 ### Generic property access
 
@@ -169,11 +173,28 @@ Start with `describe-comp` to get an overview, or `get-selection` when you mean 
 
 Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp": ...}`, `{"$layer": ...}`, `{"$property": path}`, `{"$file": path}`, `{"$enum": "BlendingMode.SCREEN"}`, `{"$marker": {...}}`, `{"$ease": {...}}`.
 
-### Previews and undo
+### Seeing
 
 | Tool | What it does |
 |---|---|
-| `render-frame-preview` | Render a frame and return it as an image |
+| `preview` | Render the current frame, chosen times or a range. Several frames come back as one labelled contact sheet. Options: coordinate `grid`, `markers` at comp points, `isolateLayers`, `maxWidth` |
+| `screenshot` | Screenshot of the After Effects window (or the whole screen), for panels, dialogs and the timeline |
+
+### 3D, expressions, tracking and drawing
+
+| Tool | What it does |
+|---|---|
+| `set-comp-settings` | Size (anchored to the centre or a corner), pixel aspect, frame rate, duration, start time, background, renderer, motion blur, shutter, frame blending, resolution and more |
+| `setup-3d` | Make layers 3D, pick a renderer, add a camera (focal length, depth of field, focus on a layer), a camera move (orbit, dolly, push in, truck, pedestal) and lights with shadows |
+| `expression` | Write an expression from a preset or your own source. `test: true` evaluates it at chosen times and reports values or errors without keeping it |
+| `track` | Track up to 8 points through a time range (forwards or backwards) and apply the motion to nulls, a layer property, a mask, two-point transform or a four-point corner pin. Returns confidence per point and a check image |
+| `roto-mask` | Create or animate a mask from point lists per time: rotoscoping, with feather, expansion and mode |
+| `draw` | Shape layers from rectangles, ellipses, stars, polygons, open or closed paths (straight or smoothed through the points), with fill, stroke, line caps and joins, and an animated write-on |
+
+### Undo
+
+| Tool | What it does |
+|---|---|
 | `try-change` | Run steps, return before/after frames, then undo (or `keep: true`) |
 | `undo` | Step back through After Effects' undo history |
 
@@ -186,9 +207,7 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 | `create-composition` | New composition |
 | `import-footage` | Import files, lists, whole folders or dialog picks from any path, as footage, sequences or layered comps, into project folders and compositions |
 | `add-to-render-queue` | Queue a composition with templates and output path; optionally render |
-| `create-text-layer`, `create-shape-layer`, `create-solid-layer`, `create-adjustment-layer` | New layers |
 | `set-layer-properties` | Common layer settings in one call |
-| `setLayerKeyframe`, `setLayerExpression` | Quick keyframe or expression on a layer property |
 | `duplicate-layer`, `delete-layer`, `move-layer`, `set-layer-parent`, `precompose-layers`, `center-layers` | Layer operations |
 
 ### Effects and presets
@@ -198,8 +217,8 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 | `apply-effect` | Add an effect by name or matchName, with optional settings |
 | `apply-effect-template` | Ready-made looks (blur, glow, color balance, drop shadow, and more) |
 | `list-layer-effects`, `list-available-effects` | Effects on a layer, or every effect installed |
-| `set-effect-property`, `set-effect-keyframe`, `remove-effect` | Edit or remove effects |
-| `apply-preset`, `list-presets`, `search-presets` | Animation presets (`.ffx`) |
+| `set-effect-property`, `remove-effect` | Edit or remove effects |
+| `apply-preset`, `list-presets` | Animation presets (`.ffx`); `list-presets` takes an optional search `query` |
 
 ### Animation library
 
@@ -221,9 +240,7 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 | Tool | What it does |
 |---|---|
 | `execute-script` | Run raw ExtendScript. Off by default (see below) |
-| `run-script` | Run a bridge command by name (compatibility) |
 | `get-results` | Read the last result; only needed after a timeout |
-| `run-bridge-test` | End-to-end test that applies two effects |
 
 ## Example workflows
 
@@ -231,7 +248,13 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 
 **Audio to markers:** `get-audio-info` → `analyze-audio-waveform` with the `sourceFilePath` → `add-markers-bulk` with the returned `peakTimes`.
 
-**Animate a shape:** `create-shape-layer` → `add-property` (e.g. `ADBE Vector Filter - Trim`) → `set-property` with `keyframes` and `keyframeOptions: { easyEase: true }` → `render-frame-preview` to check.
+**Animate a shape:** `draw` with a path and `writeOn`, or `add-layer` (shape) → `add-property` → `set-property` with `keyframes` and `keyframeOptions: { easyEase: true }` → `preview` with a `range` to check the motion.
+
+**Track and attach:** `preview` with `grid: true` to find the feature's comp coordinates → `track` with those `points` → parent a layer to the created null, or use `apply: { mode: "property", layerName: "Logo", path: "Transform/Position" }`. Four corners with `mode: "cornerPin"` replace a screen.
+
+**Rotoscope:** `preview` frames with `grid` → `roto-mask` with the outline at key times, or `track` a few edge points with `apply: { mode: "mask" }`.
+
+**3D shot:** `setup-3d` with `make3d: "all"`, a camera with `depthOfField` and `focusLayer`, and `cameraMove: { type: "orbit", amount: 30 }` → `preview` with a `range`.
 
 **Anything without a dedicated tool:** `get-attributes` on the object to see its settings and methods → `set-attributes` or `call-method`. For menu-only features, `set-selection` then `run-menu-command`.
 
@@ -252,7 +275,7 @@ Environment variables for the MCP server:
 | `AE_MCP_ANIMATION_DIR` | `<bridge folder>/animations` | Animation library folder |
 | `AE_MCP_ALLOW_RAW_SCRIPTS` | off | Set to `1` to offer `execute-script` |
 
-`execute-script` also needs **Allow raw ExtendScript** ticked in the bridge panel, so arbitrary code never runs without both switches.
+`execute-script` also needs **Allow raw ExtendScript** ticked in the bridge panel (Window > mcp-bridge-auto.jsx), so arbitrary code never runs without both switches. Everything else runs without the panel.
 
 ## Project layout
 
@@ -260,8 +283,11 @@ Environment variables for the MCP server:
 - `src/bridge.ts` - command and result exchange with the panel
 - `src/wav.ts` - WAV analysis
 - `src/presets.ts` - preset discovery
-- `src/scripts/mcp-bridge-auto.jsx` - the After Effects bridge panel (ExtendScript)
-- `install-bridge.js` - panel installer
+- `src/image.ts` - PNG decode/encode, resizing, grids, markers and contact sheets (no native dependencies)
+- `src/tracker.ts` - point tracker (normalized cross-correlation with sub-pixel refinement)
+- `src/expressions.ts` - expression presets
+- `src/scripts/mcp-bridge-auto.jsx` - the After Effects bridge (ExtendScript): startup script and optional panel
+- `install-bridge.js` - installer (`--system` also installs into the application's Startup folder)
 - `test/` - tests (`node:test`)
 
 ## Development
@@ -279,7 +305,7 @@ The tests check the panel's syntax and command table, avoid ES5+ features Extend
 ## Troubleshooting
 
 **"After Effects did not pick up the command"**
-- The panel is closed, or **Auto-run commands** is unticked.
+- After Effects was not restarted after installing, or your version ignores the per-user Startup folder: run `npm run install-bridge -- --system` or open **Window > mcp-bridge-auto.jsx** once and dock it.
 - The scripting preference above is off, or After Effects was not restarted after turning it on.
 - A dialog is open in After Effects; close it.
 
@@ -296,6 +322,12 @@ The tests check the panel's syntax and command table, avoid ES5+ features Extend
 
 **Undoing a change**
 - Use Edit > Undo in After Effects or the `undo` tool. Each command is one step named `MCP: <command>`.
+
+## Upgrading from 2.0
+
+- The bridge starts by itself; the **Auto-run commands** checkbox is gone. Run `npm run install-bridge` again and restart After Effects.
+- `render-frame-preview` is now `preview`. `get-layers` and `get-layer-clip-frames` are covered by `describe-comp`; the `create-*-layer` tools by `add-layer`; `setLayerKeyframe`, `setLayerExpression` and `set-effect-keyframe` by `set-property` and `expression`; `search-presets` by `list-presets` with `query`; `run-script` by `batch`. `run-bridge-test` is gone.
+- Shared notes on addressing, paths and values are sent once as server instructions instead of in every tool.
 
 ## Upgrading from 1.x
 

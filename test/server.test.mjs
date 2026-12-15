@@ -9,6 +9,28 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const serverPath = fileURLToPath(new URL("../build/index.js", import.meta.url));
+const { encodePng, decodePng } = await import(new URL("../build/image.js", import.meta.url));
+
+/** A 320x180 frame with a checkered 30px square whose centre is at (100 + 60*time, 90). */
+function movingSquare(time) {
+  const width = 320;
+  const height = 180;
+  const data = new Uint8Array(width * height * 4);
+  const cx = 100 + 60 * time;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const inside = Math.abs(x + 0.5 - cx) < 15 && Math.abs(y + 0.5 - 90) < 15;
+      const checker = (Math.floor((x + 0.5 - cx + 15) / 5) + Math.floor((y + 0.5 - 75) / 5)) % 2 === 0;
+      const v = inside ? (checker ? 250 : 120) : 20;
+      data[i] = v;
+      data[i + 1] = v;
+      data[i + 2] = v;
+      data[i + 3] = 255;
+    }
+  }
+  return { width, height, data };
+}
 
 // A 1x1 PNG.
 const PNG = Buffer.from(
@@ -70,7 +92,7 @@ before(async () => {
     switch (command) {
       case "listCompositions":
         return { status: "success", compositions: [{ id: 7, name: "Main" }] };
-      case "getLayerInfo":
+      case "describeComp":
       case "setProperty":
       case "applyAnimation":
       case "importFootage":
@@ -80,7 +102,14 @@ before(async () => {
       case "newProject":
       case "saveProject":
       case "batch":
+      case "setCompSettings":
+      case "testExpression":
+      case "drawShapes":
         return { status: "success", echo: args };
+      case "applyTrack":
+        return { status: "success", mode: args.mode, tracks: args.tracks };
+      case "getAttributes":
+        return { status: "success", attributes: { frameRate: 30, duration: 2, time: 0, workAreaStart: 0, workAreaDuration: 1, width: 320 } };
       case "deleteLayer":
         return { status: "error", message: "Layer not found with name 'Nope'" };
       case "exportAnimation":
@@ -92,9 +121,11 @@ before(async () => {
           }
         }
         return { status: "success", kept: !!args.keep, reverted: !args.keep, renderedTimes: args.frames.map((f) => f.time) };
-      case "renderFramePreview":
-        fs.writeFileSync(args.outputPath, PNG);
-        return { status: "success", outputPath: args.outputPath, width: 1, height: 1 };
+      case "renderFrames":
+        for (const frame of args.frames) {
+          fs.writeFileSync(frame.outputPath, encodePng(movingSquare(frame.time ?? 0)));
+        }
+        return { status: "success", compWidth: 320, compHeight: 180, frameRate: 30, frames: args.frames.map((f) => ({ time: f.time ?? 0, outputPath: f.outputPath })) };
       default:
         return { status: "success", command };
     }
@@ -111,14 +142,14 @@ after(async () => {
 test("lists the consolidated tool set", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "render-frame-preview", "get-layers", "import-footage", "add-to-render-queue", "check-bridge"]) {
+  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "preview", "screenshot", "set-comp-settings", "setup-3d", "expression", "draw", "roto-mask", "track", "import-footage", "add-to-render-queue", "check-bridge"]) {
     assert.ok(names.includes(expected), `missing ${expected}`);
   }
-  for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation"]) {
+  for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation", "render-frame-preview", "get-layers", "run-script", "create-text-layer", "setLayerKeyframe"]) {
     assert.ok(!names.includes(removed), `${removed} should be gone`);
   }
   assert.ok(!names.includes("execute-script"), "execute-script must be off by default");
-  const preview = tools.find((t) => t.name === "render-frame-preview");
+  const preview = tools.find((t) => t.name === "preview");
   assert.equal(preview.annotations.readOnlyHint, true);
   const del = tools.find((t) => t.name === "delete-layer");
   assert.equal(del.annotations.destructiveHint, true);
@@ -133,7 +164,7 @@ test("a tool call waits for its own result", async () => {
 });
 
 test("arguments reach the bridge unchanged", async () => {
-  const result = await client.callTool({ name: "get-layers", arguments: { compName: "Main" } });
+  const result = await client.callTool({ name: "describe-comp", arguments: { compName: "Main" } });
   assert.deepEqual(parse(result).echo, { compName: "Main" });
 });
 
@@ -240,18 +271,52 @@ test("bridge errors are reported with isError", async () => {
 
 test("concurrent calls each get their own result", async () => {
   const names = ["A", "B", "C", "D", "E"];
-  const results = await Promise.all(names.map((compName) => client.callTool({ name: "get-layers", arguments: { compName } })));
+  const results = await Promise.all(names.map((compName) => client.callTool({ name: "describe-comp", arguments: { compName } })));
   assert.deepEqual(results.map((r) => parse(r).echo.compName), names);
 });
 
-test("render-frame-preview returns a PNG image", async () => {
-  const result = await client.callTool({ name: "render-frame-preview", arguments: { timeInSeconds: 1 } });
-  assert.ok(!result.isError, JSON.stringify(result));
-  const image = result.content.find((c) => c.type === "image");
+test("preview returns one PNG, or a contact sheet for several frames, and cleans up", async () => {
+  const one = await client.callTool({ name: "preview", arguments: { times: [1], grid: true } });
+  assert.ok(!one.isError, JSON.stringify(one));
+  const image = one.content.find((c) => c.type === "image");
   assert.equal(image.mimeType, "image/png");
-  assert.deepEqual(Buffer.from(image.data, "base64"), PNG);
+  assert.equal(decodePng(Buffer.from(image.data, "base64")).width, 320);
+  const sheet = await client.callTool({ name: "preview", arguments: { range: { start: 0, end: 1, count: 4 } } });
+  assert.ok(!sheet.isError, JSON.stringify(sheet));
+  assert.equal(sheet.content.filter((c) => c.type === "image").length, 1);
   await new Promise((r) => setTimeout(r, 200));
-  assert.deepEqual(fs.readdirSync(bridgeDir).filter((f) => f.startsWith("preview-")), [], "preview file is cleaned up");
+  assert.deepEqual(fs.readdirSync(bridgeDir).filter((f) => f.startsWith("frame-")), [], "rendered frames are cleaned up");
+});
+
+test("track follows a moving feature and sends the motion to the bridge", async () => {
+  const result = await client.callTool({ name: "track", arguments: { points: [[100, 90]], patchSize: 30, apply: { mode: "null" } } });
+  assert.ok(!result.isError, JSON.stringify(result));
+  const data = parse(result);
+  assert.equal(data.status, "success", JSON.stringify(data));
+  assert.equal(data.frames, 30);
+  const [endX, endY] = data.stats[0].end;
+  const expectedX = 100 + 60 * (29 / 30);
+  assert.ok(Math.abs(endX - expectedX) < 1.5 && Math.abs(endY - 90) < 1.5, `ended at ${endX},${endY}`);
+  const sent = bridge.commands.filter((c) => c.command === "applyTrack").pop();
+  assert.equal(sent.args.mode, "null");
+  assert.equal(sent.args.tracks[0].samples.length, 30);
+  assert.ok(result.content.some((c) => c.type === "image"), "check image");
+});
+
+test("expression presets are written as source and can be tested", async () => {
+  const result = await client.callTool({ name: "expression", arguments: { layerName: "Box", path: "Transform/Position", preset: "wiggle", params: { frequency: 3, amplitude: 20 }, test: true, times: [0, 1] } });
+  assert.ok(!result.isError, JSON.stringify(result));
+  const data = parse(result);
+  assert.equal(data.echo.expression, "wiggle(3, 20)");
+  assert.deepEqual(data.echo.times, [0, 1]);
+  const bad = await client.callTool({ name: "expression", arguments: { layerName: "Box", path: "Transform/Position", preset: "follow" } });
+  assert.equal(bad.isError, true, "follow needs a layer");
+});
+
+test("set-comp-settings passes settings through", async () => {
+  const result = await client.callTool({ name: "set-comp-settings", arguments: { compName: "Main", width: 1080, height: 1920, frameRate: 30 } });
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(parse(result).echo.width, 1080);
 });
 
 test("analyze-audio-waveform reports a missing file as an error", async () => {

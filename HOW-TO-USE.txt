@@ -15,17 +15,19 @@ After Effects MCP - How To Use
 - args:    <absolute path to this folder>/build/index.js
 - Claude Code: claude mcp add -s user AfterEffectsMCP -- node "<absolute path>/build/index.js"
 
-4) Open the bridge panel in After Effects
-- Window > mcp-bridge-auto.jsx
-- Keep it open with "Auto-run commands" ticked.
+4) Restart After Effects
+- The bridge starts by itself and runs commands with no clicks.
+- Optional: Window > mcp-bridge-auto.jsx shows a dockable log panel.
+- If commands are not picked up: npm run install-bridge -- --system
+  (asks for admin rights once), or open the panel once and dock it.
 
 5) Check it works
-- Ask the assistant to run check-bridge, then describe-comp.
+- Ask the assistant to run check-bridge, then describe-comp and preview.
 - Tools wait for their result. get-results is only needed after a timeout.
 - Every change is one undo step in After Effects ("MCP: <command>").
 
 6) Common issues
-- "did not pick up the command": the panel is closed, Auto-run is off,
+- "did not pick up the command": After Effects was not restarted after installing,
   the scripting preference is off, or a dialog is open in After Effects.
 - Timeout: the command may still finish; call get-results.
 - Server does not start: run npm run build and check the path in your client settings.

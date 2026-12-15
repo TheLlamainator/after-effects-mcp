@@ -2108,7 +2108,7 @@ if (typeof JSON.stringify !== "function") {
         };
     })();
 }
-var BRIDGE_VERSION = "2.0.0";
+var BRIDGE_VERSION = "2.1.0";
 var checkInterval = 500;
 var isChecking = false;
 var lastRequestId = null;
@@ -2133,7 +2133,8 @@ var READ_ONLY_COMMANDS = {
     exportAnimation: true,
     getAttributes: true,
     listFonts: true,
-    getRenderQueue: true
+    getRenderQueue: true,
+    renderFrames: true
 };
 
 function getBridgeFolder() {
@@ -2224,7 +2225,7 @@ function ping() {
         bridgeVersion: BRIDGE_VERSION,
         aeVersion: app.version,
         projectName: app.project.file ? app.project.file.name : "Untitled Project",
-        allowRawScripts: !!allowScriptsCheckbox.value
+        allowRawScripts: rawScriptsAllowed()
     });
 }
 
@@ -2525,7 +2526,7 @@ function addToRenderQueue(args) {
 }
 
 function executeScript(args) {
-    if (!allowScriptsCheckbox.value) {
+    if (!rawScriptsAllowed()) {
         throw new Error("Raw ExtendScript is disabled. Tick 'Allow raw ExtendScript' in the MCP Bridge panel to allow it.");
     }
     if (!hasValue(args.code)) {
@@ -3765,7 +3766,7 @@ function tryChange(args) {
     var keep = !!args.keep;
     var result = { status: "success", composition: compSummary(comp), kept: keep };
 
-    // Smaller default than render-frame-preview: a trial returns two images per frame.
+    // Smaller default than preview: a trial returns two images per frame.
     var downsample = hasValue(args.downsample) ? Number(args.downsample) : Math.max(1, Math.ceil(comp.width / 960));
     renderFramesTo(comp, frames, "beforePath", downsample);
 
@@ -5129,6 +5130,831 @@ function getRenderQueue(args) {
         note: "Change items with set-attributes / call-method (target renderQueueItem or outputModule), e.g. applyTemplate or file." };
 }
 
+// ---------------------------------------------------------------------------
+// Frames for previews and tracking
+// ---------------------------------------------------------------------------
+
+// Render frames to PNG files. Optionally show only some layers while rendering.
+function renderFrames(args) {
+    var comp = resolveComp(args);
+    if (!(args.frames instanceof Array) || args.frames.length === 0) {
+        throw new Error("frames is required.");
+    }
+    // Render at least maxWidth wide (the server then resizes exactly), or at an explicit downsample.
+    var factor = hasValue(args.downsample) ? Math.max(1, Math.min(8, Math.round(Number(args.downsample))))
+        : (hasValue(args.maxWidth) ? Math.max(1, Math.min(8, Math.floor(comp.width / Number(args.maxWidth)))) : 1);
+    var isolate = (args.isolateLayers instanceof Array && args.isolateLayers.length > 0) ? args.isolateLayers : null;
+    var hidden = [];
+    var previousFactor = comp.resolutionFactor;
+    var rendered = [];
+    if (isolate) {
+        app.beginUndoGroup("MCP: isolate layers for preview");
+    }
+    try {
+        if (isolate) {
+            var keep = {};
+            for (var k = 0; k < isolate.length; k++) {
+                var ref = isolate[k];
+                keep[resolveLayer(comp, typeof ref === "number" ? { layerId: ref } : { layerName: ref }, true).index] = true;
+            }
+            for (var i = 1; i <= comp.numLayers; i++) {
+                var layer = comp.layer(i);
+                if (!keep[i] && layer.enabled && !(layer instanceof CameraLayer) && !(layer instanceof LightLayer)) {
+                    layer.enabled = false;
+                    hidden.push(layer);
+                }
+            }
+        }
+        if (factor > 1) {
+            comp.resolutionFactor = [factor, factor];
+        }
+        for (var f = 0; f < args.frames.length; f++) {
+            var frame = args.frames[f];
+            var time = hasValue(frame.time) ? Number(frame.time) : comp.time;
+            var outFile = new File(frame.outputPath);
+            if (outFile.exists) {
+                outFile.remove();
+            }
+            comp.saveFrameToPng(time, outFile);
+            if (!waitForPngFile(frame.outputPath, 30000)) {
+                throw new Error("After Effects did not finish rendering the frame at " + time + "s.");
+            }
+            rendered.push({ time: time, outputPath: outFile.fsName });
+        }
+    } finally {
+        comp.resolutionFactor = previousFactor;
+        for (var h = 0; h < hidden.length; h++) {
+            hidden[h].enabled = true;
+        }
+        if (isolate) {
+            app.endUndoGroup();
+        }
+    }
+    return {
+        status: "success",
+        composition: compSummary(comp),
+        compWidth: comp.width,
+        compHeight: comp.height,
+        frameRate: comp.frameRate,
+        downsample: factor,
+        frames: rendered
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Composition settings
+// ---------------------------------------------------------------------------
+
+function pickRenderer(comp, wanted) {
+    var available = comp.renderers;
+    var aliases = {
+        classic: ["ADBE Advanced 3d"],
+        "classic3d": ["ADBE Advanced 3d"],
+        advanced: ["ADBE Calder"],
+        "advanced3d": ["ADBE Calder"],
+        cinema4d: ["ADBE Ernst"],
+        c4d: ["ADBE Ernst"]
+    };
+    var key = String(wanted).toLowerCase().replace(/[\s_-]/g, "");
+    var candidates = aliases[key] || [String(wanted)];
+    for (var c = 0; c < candidates.length; c++) {
+        for (var i = 0; i < available.length; i++) {
+            if (available[i] === candidates[c]) {
+                return available[i];
+            }
+        }
+    }
+    throw new Error("Renderer '" + wanted + "' is not available. Available: " + available.join(", ") +
+        " (classic = ADBE Advanced 3d, advanced = ADBE Calder, cinema4d = ADBE Ernst).");
+}
+
+function setCompSettings(args) {
+    var comp = resolveComp(args);
+    var before = { width: comp.width, height: comp.height };
+    var changed = [];
+    var simple = ["name", "pixelAspect", "frameRate", "duration", "displayStartTime", "workAreaStart", "workAreaDuration",
+        "motionBlur", "shutterAngle", "shutterPhase", "motionBlurSamplesPerFrame", "motionBlurAdaptiveSampleLimit",
+        "frameBlending", "draft3d", "preserveNestedFrameRate", "preserveNestedResolution", "dropFrame", "hideShyLayers"];
+    for (var i = 0; i < simple.length; i++) {
+        var key = simple[i];
+        if (args[key] !== undefined && args[key] !== null) {
+            comp[key] = args[key];
+            changed.push(key);
+        }
+    }
+    if (args.bgColor instanceof Array) {
+        comp.bgColor = [args.bgColor[0], args.bgColor[1], args.bgColor[2]];
+        changed.push("bgColor");
+    }
+    if (args.resolutionFactor) {
+        comp.resolutionFactor = args.resolutionFactor instanceof Array ? args.resolutionFactor : [args.resolutionFactor, args.resolutionFactor];
+        changed.push("resolutionFactor");
+    }
+    if (hasValue(args.renderer)) {
+        comp.renderer = pickRenderer(comp, args.renderer);
+        changed.push("renderer");
+    }
+    if (hasValue(args.width) || hasValue(args.height)) {
+        var newWidth = hasValue(args.width) ? Math.round(Number(args.width)) : comp.width;
+        var newHeight = hasValue(args.height) ? Math.round(Number(args.height)) : comp.height;
+        comp.width = newWidth;
+        comp.height = newHeight;
+        changed.push("size");
+        // Like the anchor grid in Composition Settings: keep content centred unless told otherwise.
+        if (args.anchor !== "topLeft") {
+            var dx = (newWidth - before.width) / 2;
+            var dy = (newHeight - before.height) / 2;
+            if (dx !== 0 || dy !== 0) {
+                for (var l = 1; l <= comp.numLayers; l++) {
+                    var layer = comp.layer(l);
+                    if (layer.parent) {
+                        continue;
+                    }
+                    var position = layer.property("ADBE Transform Group").property("ADBE Position");
+                    try {
+                        if (position.dimensionsSeparated) {
+                            var px = layer.property("ADBE Transform Group").property("ADBE Position_0");
+                            var py = layer.property("ADBE Transform Group").property("ADBE Position_1");
+                            shiftProperty(px, dx);
+                            shiftProperty(py, dy);
+                        } else {
+                            shiftProperty(position, [dx, dy]);
+                        }
+                    } catch (e) {}
+                }
+            }
+        }
+    }
+    return {
+        status: "success",
+        changed: changed,
+        composition: {
+            id: comp.id, name: comp.name, width: comp.width, height: comp.height, pixelAspect: comp.pixelAspect,
+            frameRate: comp.frameRate, duration: comp.duration, bgColor: comp.bgColor, renderer: comp.renderer,
+            renderers: comp.renderers, motionBlur: comp.motionBlur, shutterAngle: comp.shutterAngle
+        }
+    };
+}
+
+// Add a delta to a property's value and to every keyframe.
+function shiftProperty(prop, delta) {
+    function add(value) {
+        if (value instanceof Array) {
+            var out = [];
+            for (var i = 0; i < value.length; i++) {
+                out.push(value[i] + (delta instanceof Array ? (delta[i] || 0) : delta));
+            }
+            return out;
+        }
+        return value + delta;
+    }
+    if (prop.numKeys > 0) {
+        for (var k = 1; k <= prop.numKeys; k++) {
+            prop.setValueAtKey(k, add(prop.keyValue(k)));
+        }
+    } else {
+        prop.setValue(add(prop.value));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D: renderer, 3D layers, camera (with depth of field and moves), lights, shadows
+// ---------------------------------------------------------------------------
+
+function setFirstProperty(group, candidates, value, warnings, label) {
+    for (var i = 0; i < candidates.length; i++) {
+        var prop = null;
+        try {
+            prop = group.property(candidates[i]);
+        } catch (e) {}
+        if (prop) {
+            prop.setValue(value);
+            return prop;
+        }
+    }
+    warnings.push("Could not set " + (label || candidates[0]) + " on '" + group.name + "'.");
+    return null;
+}
+
+function layerRefsToLayers(comp, refs) {
+    var layers = [];
+    if (refs === "all") {
+        for (var i = 1; i <= comp.numLayers; i++) {
+            var candidate = comp.layer(i);
+            if (!(candidate instanceof CameraLayer) && !(candidate instanceof LightLayer) && candidate.hasVideo) {
+                layers.push(candidate);
+            }
+        }
+        return layers;
+    }
+    for (var r = 0; r < refs.length; r++) {
+        layers.push(resolveLayer(comp, typeof refs[r] === "number" ? { layerId: refs[r] } : { layerName: refs[r] }, true));
+    }
+    return layers;
+}
+
+function easeAllKeys(prop) {
+    for (var k = 1; k <= prop.numKeys; k++) {
+        applyKeyframeGraphOptions(prop, k, { easyEase: true });
+    }
+}
+
+function setup3d(args) {
+    var comp = resolveComp(args);
+    var warnings = [];
+    var result = { status: "success", composition: compSummary(comp) };
+    var i;
+
+    if (hasValue(args.renderer)) {
+        comp.renderer = pickRenderer(comp, args.renderer);
+        result.renderer = comp.renderer;
+    }
+    if (args.make3d) {
+        var layers = layerRefsToLayers(comp, args.make3d);
+        for (i = 0; i < layers.length; i++) {
+            layers[i].threeDLayer = true;
+        }
+        result.made3d = layers.length;
+    }
+    if (args.castShadows) {
+        var casters = layerRefsToLayers(comp, args.castShadows);
+        for (i = 0; i < casters.length; i++) {
+            casters[i].threeDLayer = true;
+            var material = casters[i].property("ADBE Material Options Group");
+            setFirstProperty(material, ["ADBE Casts Shadows", "Casts Shadows"], 1, warnings, "Casts Shadows");
+        }
+        result.shadowCasters = casters.length;
+    }
+
+    var camera = null;
+    if (args.camera) {
+        var spec = args.camera;
+        var focal = hasValue(spec.focalLength) ? Number(spec.focalLength) : 50;
+        var zoom = hasValue(spec.zoom) ? Number(spec.zoom) : comp.width * focal / 36;
+        camera = comp.layers.addCamera(spec.name || "Camera", [comp.width / 2, comp.height / 2]);
+        var transform = camera.property("ADBE Transform Group");
+        var options = camera.property("ADBE Camera Options Group");
+        setFirstProperty(options, ["ADBE Camera Zoom", "Zoom"], zoom, warnings, "Zoom");
+        var poi = (spec.pointOfInterest instanceof Array) ? spec.pointOfInterest : [comp.width / 2, comp.height / 2, 0];
+        var pos = (spec.position instanceof Array) ? spec.position : [poi[0], poi[1], poi[2] - zoom];
+        transform.property("ADBE Position").setValue(pos);
+        if (spec.oneNode) {
+            camera.autoOrient = AutoOrientType.NO_AUTO_ORIENT;
+            if (spec.orientation instanceof Array) {
+                transform.property("ADBE Orientation").setValue(spec.orientation);
+            }
+        } else {
+            transform.property("ADBE Anchor Point").setValue(poi);
+        }
+        if (spec.depthOfField) {
+            setFirstProperty(options, ["ADBE Camera Depth of Field", "Depth of Field"], 1, warnings, "Depth of Field");
+            if (hasValue(spec.aperture)) {
+                setFirstProperty(options, ["ADBE Camera Aperture", "Aperture"], Number(spec.aperture), warnings, "Aperture");
+            }
+            if (hasValue(spec.blurLevel)) {
+                setFirstProperty(options, ["ADBE Camera Blur Level", "Blur Level"], Number(spec.blurLevel), warnings, "Blur Level");
+            }
+            var focus = null;
+            try {
+                focus = options.property("ADBE Camera Focus Distance");
+            } catch (e) {}
+            if (focus && hasValue(spec.focusLayer)) {
+                var target = resolveLayer(comp, typeof spec.focusLayer === "number" ? { layerId: spec.focusLayer } : { layerName: spec.focusLayer }, true);
+                focus.expression = "var t = thisComp.layer(" + JSON.stringify(target.name) + ");\nlength(toWorld([0,0,0]), t.toWorld(t.anchorPoint));";
+            } else if (focus && hasValue(spec.focusDistance)) {
+                focus.setValue(Number(spec.focusDistance));
+            }
+        }
+        result.camera = layerSummary(camera);
+        result.camera.zoom = zoom;
+    }
+
+    if (args.cameraMove) {
+        var move = args.cameraMove;
+        if (!camera) {
+            camera = hasValue(move.cameraLayer)
+                ? resolveLayer(comp, typeof move.cameraLayer === "number" ? { layerId: move.cameraLayer } : { layerName: move.cameraLayer }, true)
+                : comp.activeCamera;
+        }
+        if (!camera) {
+            throw new Error("No camera: add one with camera or name it in cameraMove.cameraLayer.");
+        }
+        var start = hasValue(move.startTime) ? Number(move.startTime) : 0;
+        var end = start + (hasValue(move.duration) ? Number(move.duration) : comp.duration - start);
+        var amount = Number(move.amount || 0);
+        var camTransform = camera.property("ADBE Transform Group");
+        var camPos = camTransform.property("ADBE Position");
+        var camPoi = camTransform.property("ADBE Anchor Point");
+        var twoNode = camera.autoOrient === AutoOrientType.CAMERA_OR_POINT_OF_INTEREST;
+        var p0 = camPos.valueAtTime(start, false);
+        if (move.type === "orbit") {
+            var centre = twoNode ? camPoi.valueAtTime(start, false) : [comp.width / 2, comp.height / 2, 0];
+            var rig = comp.layers.addNull(comp.duration);
+            rig.name = "Camera Rig";
+            rig.threeDLayer = true;
+            rig.property("ADBE Transform Group").property("ADBE Position").setValue(centre);
+            camera.parent = rig;
+            var rotY = rig.property("ADBE Transform Group").property("ADBE Rotate Y");
+            rotY.setValueAtTime(start, 0);
+            rotY.setValueAtTime(end, amount || 360);
+            if (move.ease !== false) { easeAllKeys(rotY); }
+            result.rig = layerSummary(rig);
+        } else {
+            var axis = { dolly: 2, pushIn: 2, truck: 0, pedestal: 1 }[move.type];
+            if (axis === undefined) {
+                throw new Error("cameraMove.type must be orbit, dolly, pushIn, truck or pedestal.");
+            }
+            var p1 = [p0[0], p0[1], p0[2]];
+            p1[axis] += amount;
+            camPos.setValueAtTime(start, p0);
+            camPos.setValueAtTime(end, p1);
+            if (move.ease !== false) { easeAllKeys(camPos); }
+            if (twoNode && axis !== 2) {
+                var q0 = camPoi.valueAtTime(start, false);
+                var q1 = [q0[0], q0[1], q0[2]];
+                q1[axis] += amount;
+                camPoi.setValueAtTime(start, q0);
+                camPoi.setValueAtTime(end, q1);
+                if (move.ease !== false) { easeAllKeys(camPoi); }
+            }
+        }
+        result.cameraMove = move.type;
+    }
+
+    if (args.lights instanceof Array) {
+        result.lights = [];
+        for (i = 0; i < args.lights.length; i++) {
+            var lightSpec = args.lights[i] || {};
+            var light = comp.layers.addLight(lightSpec.name || "Light " + (i + 1), [comp.width / 2, comp.height / 2]);
+            var typeName = String(lightSpec.type || "SPOT").toUpperCase();
+            if (LightType[typeName] !== undefined) {
+                light.lightType = LightType[typeName];
+            }
+            var lightTransform = light.property("ADBE Transform Group");
+            if (lightSpec.position instanceof Array) {
+                lightTransform.property("ADBE Position").setValue(lightSpec.position);
+            }
+            if (lightSpec.pointOfInterest instanceof Array) {
+                try { lightTransform.property("ADBE Anchor Point").setValue(lightSpec.pointOfInterest); } catch (e2) {}
+            }
+            var lightOptions = light.property("ADBE Light Options Group");
+            if (hasValue(lightSpec.intensity)) { setFirstProperty(lightOptions, ["ADBE Light Intensity", "Intensity"], Number(lightSpec.intensity), warnings, "Intensity"); }
+            if (lightSpec.color instanceof Array) { setFirstProperty(lightOptions, ["ADBE Light Color", "Color"], [lightSpec.color[0], lightSpec.color[1], lightSpec.color[2], 1], warnings, "Color"); }
+            if (hasValue(lightSpec.coneAngle)) { setFirstProperty(lightOptions, ["ADBE Light Cone Angle", "Cone Angle"], Number(lightSpec.coneAngle), warnings, "Cone Angle"); }
+            if (hasValue(lightSpec.coneFeather)) { setFirstProperty(lightOptions, ["ADBE Light Cone Feather 2", "Cone Feather"], Number(lightSpec.coneFeather), warnings, "Cone Feather"); }
+            if (lightSpec.castsShadows) {
+                setFirstProperty(lightOptions, ["ADBE Light Casts Shadows", "Casts Shadows"], 1, warnings, "Casts Shadows");
+                if (hasValue(lightSpec.shadowDarkness)) { setFirstProperty(lightOptions, ["ADBE Light Shadow Darkness", "Shadow Darkness"], Number(lightSpec.shadowDarkness), warnings, "Shadow Darkness"); }
+                if (hasValue(lightSpec.shadowDiffusion)) { setFirstProperty(lightOptions, ["ADBE Light Shadow Diffusion", "Shadow Diffusion"], Number(lightSpec.shadowDiffusion), warnings, "Shadow Diffusion"); }
+            }
+            result.lights.push(layerSummary(light));
+        }
+    }
+    if (warnings.length) {
+        result.warnings = warnings;
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Drawing (shape layers) and rotoscoping (masks)
+// ---------------------------------------------------------------------------
+
+// Bezier vertices and tangents through points; smooth uses Catmull-Rom tangents.
+function bezierFromPoints(points, smooth, closed) {
+    var n = points.length;
+    var inT = [];
+    var outT = [];
+    for (var i = 0; i < n; i++) {
+        if (!smooth || n < 3) {
+            inT.push([0, 0]);
+            outT.push([0, 0]);
+            continue;
+        }
+        var prev = points[i > 0 ? i - 1 : (closed ? n - 1 : 0)];
+        var next = points[i < n - 1 ? i + 1 : (closed ? 0 : n - 1)];
+        var tx = (next[0] - prev[0]) / 6;
+        var ty = (next[1] - prev[1]) / 6;
+        if (!closed && (i === 0 || i === n - 1)) {
+            tx = 0;
+            ty = 0;
+        }
+        inT.push([-tx, -ty]);
+        outT.push([tx, ty]);
+    }
+    return { vertices: points, inTangents: inT, outTangents: outT, closed: closed };
+}
+
+function makeShape(spec) {
+    var shape = new Shape();
+    shape.vertices = spec.vertices;
+    shape.inTangents = spec.inTangents;
+    shape.outTangents = spec.outTangents;
+    shape.closed = spec.closed;
+    return shape;
+}
+
+var LINE_CAPS = { butt: 1, round: 2, projecting: 3, square: 3 };
+var LINE_JOINS = { miter: 1, round: 2, bevel: 3 };
+
+function addShapeItem(contents, spec, warnings) {
+    var group = contents.addProperty("ADBE Vector Group");
+    if (hasValue(spec.name)) {
+        group.name = String(spec.name);
+    }
+    var items = group.property("ADBE Vectors Group");
+    var type = spec.type || "path";
+    var shapeProp;
+    if (type === "rect") {
+        shapeProp = items.addProperty("ADBE Vector Shape - Rect");
+        shapeProp.property("ADBE Vector Rect Size").setValue(spec.size || [200, 200]);
+        shapeProp.property("ADBE Vector Rect Position").setValue(spec.center || [0, 0]);
+        if (hasValue(spec.roundness)) { shapeProp.property("ADBE Vector Rect Roundness").setValue(Number(spec.roundness)); }
+    } else if (type === "ellipse") {
+        shapeProp = items.addProperty("ADBE Vector Shape - Ellipse");
+        shapeProp.property("ADBE Vector Ellipse Size").setValue(spec.size || [200, 200]);
+        shapeProp.property("ADBE Vector Ellipse Position").setValue(spec.center || [0, 0]);
+    } else if (type === "star" || type === "polygon") {
+        shapeProp = items.addProperty("ADBE Vector Shape - Star");
+        shapeProp.property("ADBE Vector Star Type").setValue(type === "star" ? 1 : 2);
+        shapeProp.property("ADBE Vector Star Points").setValue(hasValue(spec.points) ? Number(spec.points) : 5);
+        shapeProp.property("ADBE Vector Star Position").setValue(spec.center || [0, 0]);
+        shapeProp.property("ADBE Vector Star Outer Radius").setValue(hasValue(spec.radius) ? Number(spec.radius) : 100);
+        if (type === "star") {
+            shapeProp.property("ADBE Vector Star Inner Radius").setValue(hasValue(spec.innerRadius) ? Number(spec.innerRadius) : (hasValue(spec.radius) ? Number(spec.radius) / 2 : 50));
+        }
+        if (hasValue(spec.rotation)) { shapeProp.property("ADBE Vector Star Rotation").setValue(Number(spec.rotation)); }
+    } else if (type === "path" || type === "line") {
+        if (!(spec.points instanceof Array) || spec.points.length < 2) {
+            throw new Error("A path needs points: [[x,y], [x,y], ...].");
+        }
+        shapeProp = items.addProperty("ADBE Vector Shape - Group");
+        var closed = type === "line" ? false : spec.closed !== false;
+        shapeProp.property("ADBE Vector Shape").setValue(makeShape(bezierFromPoints(spec.points, !!spec.smooth, closed)));
+    } else {
+        throw new Error("Shape type must be path, line, rect, ellipse, star or polygon.");
+    }
+    var strokeColor = spec.stroke;
+    var fillColor = spec.fill;
+    if (strokeColor === undefined && fillColor === undefined) {
+        fillColor = type === "line" ? null : [1, 1, 1];
+        strokeColor = type === "line" ? [1, 1, 1] : null;
+    }
+    if (strokeColor) {
+        var stroke = items.addProperty("ADBE Vector Graphic - Stroke");
+        stroke.property("ADBE Vector Stroke Color").setValue([strokeColor[0], strokeColor[1], strokeColor[2], 1]);
+        stroke.property("ADBE Vector Stroke Width").setValue(hasValue(spec.strokeWidth) ? Number(spec.strokeWidth) : 6);
+        if (hasValue(spec.strokeOpacity)) { stroke.property("ADBE Vector Stroke Opacity").setValue(Number(spec.strokeOpacity)); }
+        try {
+            if (spec.lineCap) { stroke.property("ADBE Vector Stroke Line Cap").setValue(LINE_CAPS[spec.lineCap] || 2); }
+            if (spec.lineJoin) { stroke.property("ADBE Vector Stroke Line Join").setValue(LINE_JOINS[spec.lineJoin] || 2); }
+        } catch (e) {
+            warnings.push("Line cap/join not set: " + e.toString());
+        }
+    }
+    if (fillColor) {
+        var fill = items.addProperty("ADBE Vector Graphic - Fill");
+        fill.property("ADBE Vector Fill Color").setValue([fillColor[0], fillColor[1], fillColor[2], 1]);
+        if (hasValue(spec.fillOpacity)) { fill.property("ADBE Vector Fill Opacity").setValue(Number(spec.fillOpacity)); }
+    }
+    return group;
+}
+
+function addWriteOn(contents, spec) {
+    var trim = contents.addProperty("ADBE Vector Filter - Trim");
+    var endProp = trim.property("ADBE Vector Trim End");
+    var start = hasValue(spec.startTime) ? Number(spec.startTime) : 0;
+    var duration = hasValue(spec.duration) ? Number(spec.duration) : 1;
+    endProp.setValueAtTime(start, 0);
+    endProp.setValueAtTime(start + duration, 100);
+    if (spec.ease !== false) {
+        easeAllKeys(endProp);
+    }
+    return trim;
+}
+
+function drawShapes(args) {
+    var comp = resolveComp(args);
+    var warnings = [];
+    var layer = resolveLayer(comp, args, false);
+    var created = false;
+    if (!layer) {
+        layer = comp.layers.addShape();
+        layer.name = hasValue(args.name) ? String(args.name) : "Drawing";
+        // Layer space = comp space, so coordinates match the preview image.
+        layer.property("ADBE Transform Group").property("ADBE Anchor Point").setValue([0, 0]);
+        layer.property("ADBE Transform Group").property("ADBE Position").setValue([0, 0]);
+        created = true;
+    } else if (!(layer instanceof ShapeLayer)) {
+        throw new Error("'" + layer.name + "' is not a shape layer; leave out the layer to create one.");
+    }
+    if (hasValue(args.startTime)) {
+        layer.startTime = Number(args.startTime);
+    }
+    var contents = layer.property("ADBE Root Vectors Group");
+    var groups = [];
+    var shapes = args.shapes || [];
+    for (var i = 0; i < shapes.length; i++) {
+        var group = addShapeItem(contents, shapes[i] || {}, warnings);
+        groups.push({ name: group.name, path: propertyPathOf(group) });
+    }
+    if (args.writeOn) {
+        addWriteOn(contents, args.writeOn === true ? {} : args.writeOn);
+    }
+    return { status: "success", layer: layerSummary(layer), created: created, groups: groups, warnings: warnings.length ? warnings : undefined };
+}
+
+// Convert composition coordinates to a layer's own space at a time.
+function compToLayerPoints(layer, points, time) {
+    var transform = layer.property("ADBE Transform Group");
+    var simple = !layer.parent && !layer.threeDLayer;
+    var out = [];
+    var i;
+    if (simple) {
+        var pos = transform.property("ADBE Position").valueAtTime(time, false);
+        var anchor = transform.property("ADBE Anchor Point").valueAtTime(time, false);
+        var scale = transform.property("ADBE Scale").valueAtTime(time, false);
+        var rot = transform.property("ADBE Rotate Z").valueAtTime(time, false) * Math.PI / 180;
+        var cos = Math.cos(-rot);
+        var sin = Math.sin(-rot);
+        for (i = 0; i < points.length; i++) {
+            var dx = points[i][0] - pos[0];
+            var dy = points[i][1] - pos[1];
+            var rx = dx * cos - dy * sin;
+            var ry = dx * sin + dy * cos;
+            out.push([rx / (scale[0] / 100) + anchor[0], ry / (scale[1] / 100) + anchor[1]]);
+        }
+        return out;
+    }
+    // Parented or 3D layers: let After Effects do the maths with fromComp().
+    var helper = layer.property("ADBE Effect Parade").addProperty("ADBE Point Control");
+    var point = helper.property(1);
+    try {
+        for (i = 0; i < points.length; i++) {
+            point.expression = "fromComp([" + points[i][0] + "," + points[i][1] + "])";
+            var v = point.valueAtTime(time, false);
+            out.push([v[0], v[1]]);
+        }
+    } finally {
+        helper.remove();
+    }
+    return out;
+}
+
+var MASK_MODES = { add: "ADD", subtract: "SUBTRACT", intersect: "INTERSECT", lighten: "LIGHTEN", darken: "DARKEN", difference: "DIFFERENCE", none: "NONE" };
+
+function findOrAddMask(layer, args) {
+    var masks = layer.property("ADBE Mask Parade");
+    if (hasValue(args.maskIndex)) {
+        return masks.property(Number(args.maskIndex));
+    }
+    if (hasValue(args.maskName)) {
+        for (var i = 1; i <= masks.numProperties; i++) {
+            if (masks.property(i).name === args.maskName) {
+                return masks.property(i);
+            }
+        }
+    }
+    var mask = masks.addProperty("ADBE Mask Atom");
+    if (hasValue(args.maskName)) {
+        mask.name = String(args.maskName);
+    }
+    return mask;
+}
+
+function rotoMask(args) {
+    var comp = resolveComp(args);
+    var layer = resolveLayer(comp, args, true);
+    var mask = findOrAddMask(layer, args);
+    var pathProp = mask.property("ADBE Mask Shape");
+    var keys = args.keyframes || [];
+    if (keys.length === 0) {
+        throw new Error("keyframes is required: [{ time, points: [[x,y], ...] }].");
+    }
+    var inLayerSpace = args.space === "layer";
+    var times = [];
+    var values = [];
+    for (var k = 0; k < keys.length; k++) {
+        var key = keys[k];
+        var t = hasValue(key.time) ? Number(key.time) : comp.time;
+        var pts = inLayerSpace ? key.points : compToLayerPoints(layer, key.points, t);
+        var bez = bezierFromPoints(pts, key.smooth !== undefined ? !!key.smooth : args.smooth !== false, true);
+        times.push(t);
+        values.push(makeShape(bez));
+    }
+    if (args.replaceKeyframes !== false) {
+        for (var r = pathProp.numKeys; r >= 1; r--) {
+            pathProp.removeKey(r);
+        }
+    }
+    if (times.length === 1 && !args.keyframeSingle) {
+        pathProp.setValue(values[0]);
+    } else {
+        pathProp.setValuesAtTimes(times, values);
+    }
+    if (hasValue(args.mode) && MASK_MODES[args.mode]) {
+        mask.maskMode = MaskMode[MASK_MODES[args.mode]];
+    }
+    if (args.inverted !== undefined) { mask.inverted = !!args.inverted; }
+    if (hasValue(args.feather)) {
+        var feather = args.feather instanceof Array ? args.feather : [args.feather, args.feather];
+        mask.property("ADBE Mask Feather").setValue(feather);
+    }
+    if (hasValue(args.expansion)) { mask.property("ADBE Mask Offset").setValue(Number(args.expansion)); }
+    if (hasValue(args.opacity)) { mask.property("ADBE Mask Opacity").setValue(Number(args.opacity)); }
+    return {
+        status: "success",
+        layer: layerSummary(layer),
+        mask: { name: mask.name, index: mask.propertyIndex, path: propertyPathOf(pathProp) },
+        keyframes: pathProp.numKeys
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Applying tracking data
+// ---------------------------------------------------------------------------
+
+function trackTimesAndPoints(track) {
+    var times = [];
+    var points = [];
+    for (var i = 0; i < track.samples.length; i++) {
+        times.push(Number(track.samples[i][0]));
+        points.push([Number(track.samples[i][1]), Number(track.samples[i][2])]);
+    }
+    return { times: times, points: points };
+}
+
+function linearKeys(prop) {
+    for (var k = 1; k <= prop.numKeys; k++) {
+        prop.setInterpolationTypeAtKey(k, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR);
+    }
+}
+
+function applyTrack(args) {
+    var comp = resolveComp(args);
+    var tracks = args.tracks || [];
+    if (tracks.length === 0) {
+        throw new Error("tracks is required.");
+    }
+    var mode = args.mode || "null";
+    var result = { status: "success", mode: mode, composition: compSummary(comp), layers: [] };
+    var i;
+    var data;
+
+    if (mode === "null") {
+        for (i = 0; i < tracks.length; i++) {
+            data = trackTimesAndPoints(tracks[i]);
+            var nul = comp.layers.addNull(comp.duration);
+            nul.name = tracks[i].name || ("Track Point " + (i + 1));
+            var position = nul.property("ADBE Transform Group").property("ADBE Position");
+            position.setValuesAtTimes(data.times, data.points);
+            linearKeys(position);
+            result.layers.push(layerSummary(nul));
+        }
+        return result;
+    }
+
+    if (mode === "transform") {
+        // Two points: position from the first, rotation and scale from the pair.
+        if (tracks.length < 2) {
+            throw new Error("transform mode needs two tracks.");
+        }
+        var a = trackTimesAndPoints(tracks[0]);
+        var b = trackTimesAndPoints(tracks[1]);
+        var rig = comp.layers.addNull(comp.duration);
+        rig.name = args.name || "Track Transform";
+        var t = rig.property("ADBE Transform Group");
+        var baseAngle = Math.atan2(b.points[0][1] - a.points[0][1], b.points[0][0] - a.points[0][0]);
+        var baseDist = Math.sqrt(Math.pow(b.points[0][0] - a.points[0][0], 2) + Math.pow(b.points[0][1] - a.points[0][1], 2));
+        var rotations = [];
+        var scales = [];
+        for (i = 0; i < a.times.length; i++) {
+            var angle = Math.atan2(b.points[i][1] - a.points[i][1], b.points[i][0] - a.points[i][0]);
+            var dist = Math.sqrt(Math.pow(b.points[i][0] - a.points[i][0], 2) + Math.pow(b.points[i][1] - a.points[i][1], 2));
+            rotations.push((angle - baseAngle) * 180 / Math.PI);
+            var s = baseDist > 0 ? dist / baseDist * 100 : 100;
+            scales.push([s, s]);
+        }
+        t.property("ADBE Position").setValuesAtTimes(a.times, a.points);
+        t.property("ADBE Rotate Z").setValuesAtTimes(a.times, rotations);
+        t.property("ADBE Scale").setValuesAtTimes(a.times, scales);
+        linearKeys(t.property("ADBE Position"));
+        result.layers.push(layerSummary(rig));
+        result.note = "Parent layers to '" + rig.name + "' to follow the tracked position, rotation and scale.";
+        return result;
+    }
+
+    var layer = resolveLayer(comp, args, true);
+    if (mode === "property") {
+        var target = resolvePropertyFromPath(layer, normalizePathTokens(args.path || ["ADBE Transform Group", "ADBE Position"]));
+        data = trackTimesAndPoints(tracks[0]);
+        var values = [];
+        var base = args.relative ? target.valueAtTime(data.times[0], false) : null;
+        for (i = 0; i < data.points.length; i++) {
+            var p = data.points[i];
+            if (base) {
+                var v = [];
+                for (var d = 0; d < base.length; d++) {
+                    v.push(base[d] + (d < 2 ? p[d] - data.points[0][d] : 0));
+                }
+                values.push(v);
+            } else {
+                values.push(target.value instanceof Array && target.value.length === 3 ? [p[0], p[1], target.value[2]] : p);
+            }
+        }
+        target.setValuesAtTimes(data.times, values);
+        linearKeys(target);
+        result.layers.push(layerSummary(layer));
+        return result;
+    }
+
+    if (mode === "mask") {
+        // Move a mask with the track: its shape at the first time, offset by the tracked movement.
+        var mask = findOrAddMask(layer, { maskIndex: hasValue(args.maskIndex) ? args.maskIndex : 1, maskName: args.maskName });
+        var shapeProp = mask.property("ADBE Mask Shape");
+        data = trackTimesAndPoints(tracks[0]);
+        var startShape = shapeProp.valueAtTime(data.times[0], false);
+        var startInLayer = compToLayerPoints(layer, [data.points[0]], data.times[0])[0];
+        var shapes = [];
+        var tracked = [];
+        for (i = 0; i < data.times.length; i++) {
+            tracked.push(compToLayerPoints(layer, [data.points[i]], data.times[i])[0]);
+        }
+        for (i = 0; i < data.times.length; i++) {
+            var dx = tracked[i][0] - startInLayer[0];
+            var dy = tracked[i][1] - startInLayer[1];
+            var moved = [];
+            for (var vtx = 0; vtx < startShape.vertices.length; vtx++) {
+                moved.push([startShape.vertices[vtx][0] + dx, startShape.vertices[vtx][1] + dy]);
+            }
+            shapes.push(makeShape({ vertices: moved, inTangents: startShape.inTangents, outTangents: startShape.outTangents, closed: startShape.closed }));
+        }
+        shapeProp.setValuesAtTimes(data.times, shapes);
+        result.layers.push(layerSummary(layer));
+        result.mask = mask.name;
+        return result;
+    }
+
+    if (mode === "cornerPin") {
+        if (tracks.length < 4) {
+            throw new Error("cornerPin needs four tracks: upper left, upper right, lower left, lower right.");
+        }
+        var pin = layer.property("ADBE Effect Parade").addProperty("ADBE Corner Pin");
+        for (var c = 0; c < 4; c++) {
+            data = trackTimesAndPoints(tracks[c]);
+            var layerPoints = [];
+            for (i = 0; i < data.times.length; i++) {
+                layerPoints.push(compToLayerPoints(layer, [data.points[i]], data.times[i])[0]);
+            }
+            var corner = pin.property(c + 1);
+            corner.setValuesAtTimes(data.times, layerPoints);
+            linearKeys(corner);
+        }
+        result.layers.push(layerSummary(layer));
+        result.effect = pin.name;
+        return result;
+    }
+    throw new Error("mode must be null, transform, property, mask or cornerPin.");
+}
+
+// ---------------------------------------------------------------------------
+// Expressions: try one out without keeping it
+// ---------------------------------------------------------------------------
+
+function testExpression(args) {
+    var target = resolveTargetProperty(args);
+    var prop = target.property;
+    if (!prop.canSetExpression) {
+        throw new Error("'" + prop.name + "' does not support expressions.");
+    }
+    var oldExpression = prop.expression;
+    var oldEnabled = prop.expressionEnabled;
+    var times = (args.times instanceof Array && args.times.length) ? args.times : [target.comp.time];
+    var samples = [];
+    var error = "";
+    try {
+        prop.expression = String(args.expression);
+        for (var i = 0; i < times.length && i < 200; i++) {
+            var v = prop.valueAtTime(Number(times[i]), false);
+            samples.push({ time: Number(times[i]), value: serializeAeValue(v, prop.propertyValueType) });
+        }
+        error = prop.expressionError || "";
+    } finally {
+        if (!args.keep) {
+            prop.expression = oldExpression;
+            try { prop.expressionEnabled = oldEnabled; } catch (e) {}
+        }
+    }
+    return {
+        status: error ? "error" : "success",
+        property: { name: prop.name, path: propertyPathOf(prop) },
+        kept: !!args.keep,
+        expressionError: error || undefined,
+        message: error ? "Expression error: " + error : undefined,
+        samples: samples
+    };
+}
+
 var COMMANDS = {
     ping: ping,
     getProjectInfo: getProjectInfo,
@@ -5192,7 +6018,14 @@ var COMMANDS = {
     addLayer: addLayer,
     setSelection: setSelection,
     listFonts: listFonts,
-    getRenderQueue: getRenderQueue
+    getRenderQueue: getRenderQueue,
+    renderFrames: renderFrames,
+    setCompSettings: setCompSettings,
+    setup3d: setup3d,
+    drawShapes: drawShapes,
+    rotoMask: rotoMask,
+    applyTrack: applyTrack,
+    testExpression: testExpression
 };
 
 // Commands that manage their own undo steps (they must not run inside another undo group).
@@ -5288,7 +6121,7 @@ function logToPanel(message) {
 }
 
 function checkForCommands() {
-    if (!autoRunCheckbox.value || isChecking) {
+    if (isChecking) {
         return;
     }
     isChecking = true;
@@ -5322,37 +6155,70 @@ function checkForCommands() {
     isChecking = false;
 }
 
+// ---------------------------------------------------------------------------
+// Start-up. The bridge runs with or without a visible panel:
+// - from Scripts/Startup (AE_MCP_HEADLESS is set) it starts when After Effects launches;
+// - from Window > mcp-bridge-auto.jsx it shows a dockable panel (which reopens with the workspace).
+// Either way there is one polling task per session, and closing the panel does not stop it.
+// ---------------------------------------------------------------------------
+
 var aeVersion = parseFloat(app.version);
-var panel = new Window("palette", "MCP Bridge Auto", undefined);
-panel.orientation = "column";
-panel.alignChildren = ["fill", "top"];
-panel.spacing = 10;
-panel.margins = 16;
-var statusText = panel.add("statictext", undefined, "Waiting for commands...");
-statusText.alignment = ["fill", "top"];
-var logPanel = panel.add("panel", undefined, "Command Log");
-logPanel.orientation = "column";
-logPanel.alignChildren = ["fill", "fill"];
-var logText = logPanel.add("edittext", undefined, "", {multiline: true, readonly: true});
-logText.preferredSize.height = 200;
-var autoRunCheckbox = panel.add("checkbox", undefined, "Auto-run commands");
-autoRunCheckbox.value = true;
-var allowScriptsCheckbox = panel.add("checkbox", undefined, "Allow raw ExtendScript (execute-script tool)");
-allowScriptsCheckbox.value = false;
+var statusText = null;
+var logText = null;
+var allowScriptsCheckbox = null;
 
-var checkButton = panel.add("button", undefined, "Check for Commands Now");
-checkButton.onClick = function() {
-    checkForCommands();
-};
+function rawScriptsAllowed() {
+    try {
+        return !!(allowScriptsCheckbox && allowScriptsCheckbox.value);
+    } catch (e) {
+        return false;
+    }
+}
 
-var commandTaskId = app.scheduleTask("checkForCommands()", checkInterval, true);
-panel.onClose = function() {
-    try { app.cancelTask(commandTaskId); } catch (e) {}
-};
+function startBridgeTask() {
+    try {
+        if ($.global.AE_MCP_TASK_ID) {
+            app.cancelTask($.global.AE_MCP_TASK_ID);
+        }
+    } catch (e) {}
+    $.global.AE_MCP_TASK_ID = app.scheduleTask("checkForCommands()", checkInterval, true);
+}
 
-logToPanel("MCP Bridge v" + BRIDGE_VERSION + " started (After Effects " + app.version + ")");
+function buildPanel(container) {
+    var docked = container instanceof Panel;
+    var panel = docked ? container : new Window("palette", "MCP Bridge", undefined, { resizeable: true });
+    panel.orientation = "column";
+    panel.alignChildren = ["fill", "top"];
+    panel.spacing = 6;
+    panel.margins = 8;
+    statusText = panel.add("statictext", undefined, "Bridge running - commands run automatically.");
+    statusText.alignment = ["fill", "top"];
+    logText = panel.add("edittext", undefined, "", { multiline: true, readonly: true, scrolling: true });
+    logText.alignment = ["fill", "fill"];
+    logText.preferredSize = [320, 160];
+    allowScriptsCheckbox = panel.add("checkbox", undefined, "Allow raw ExtendScript (execute-script)");
+    allowScriptsCheckbox.value = false;
+    var checkButton = panel.add("button", undefined, "Check now");
+    checkButton.onClick = function () {
+        checkForCommands();
+    };
+    if (docked) {
+        panel.layout.layout(true);
+        panel.onResizing = panel.onResize = function () {
+            this.layout.resize();
+        };
+    } else {
+        panel.onResizing = panel.onResize = function () {
+            this.layout.resize();
+        };
+        panel.center();
+        panel.show();
+    }
+}
+
+startBridgeTask();
+if (typeof AE_MCP_HEADLESS === "undefined" || !AE_MCP_HEADLESS) {
+    buildPanel(this);
+}
+logToPanel("MCP Bridge v" + BRIDGE_VERSION + " running (After Effects " + app.version + ")");
 logToPanel("Command file: " + getCommandFilePath());
-setStatus("Ready - Auto-run is " + (autoRunCheckbox.value ? "ON" : "OFF"));
-
-panel.center();
-panel.show();
