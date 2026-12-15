@@ -291,6 +291,12 @@ Bridge folder: ${BRIDGE_DIR}
 - new-project, open-project, close-project and save-project manage projects; they never discard unsaved work unless told to (unsavedChanges).
 - import-footage takes files, lists, whole folders or a dialog, from any path (~ and %VARS% work), into project folders.
 
+## Anything else a person can do
+- get-attributes / set-attributes read and change any object's settings (layers, comps, footage, project, Render Queue); enums by name.
+- call-method runs any method of those objects (replace footage, duplicate comps, export MOGRTs, reduce project, ...).
+- add-layer adds nulls, cameras, lights, text, shapes, solids, adjustment layers or footage.
+- set-selection + run-menu-command reach menu-only features; list-fonts and get-render-queue help with text and output.
+
 ## Seeing your work
 - render-frame-preview returns a PNG of a comp frame. Use downsample for large comps.
 
@@ -1371,7 +1377,8 @@ const BATCH_COMMANDS = [
   "setLayerKeyframe", "setLayerExpression", "applyEffect", "applyEffectTemplate", "listLayerEffects",
   "setEffectProperty", "setEffectKeyframe", "applyLayerPreset", "removeLayerEffect", "centerLayers", "addMarker",
   "addMarkersFromArray", "setLayerAudioLevels", "importFootage", "duplicateLayer", "deleteLayer", "moveLayer",
-  "setLayerParent", "precomposeLayers",
+  "setLayerParent", "precomposeLayers", "getAttributes", "setAttributes", "callMethod", "addLayer", "setSelection",
+  "importFootage", "describeComp", "copyAnimation", "applyAnimation",
 ] as const;
 
 bridgeTool("batch", {
@@ -1667,6 +1674,168 @@ server.registerTool(
     }
   },
 );
+
+// ---------------------------------------------------------------------------
+// Any object: attributes and methods
+// ---------------------------------------------------------------------------
+
+const OBJECT_TARGET_NOTE =
+  "target picks the object: project; item (itemId/itemName/itemIndex: any project item, including comps, footage and folders); " +
+  "comp; layer; property (layer + path); footageSource (an item's interpretation: alpha, frame rate, fields, loop); " +
+  "renderQueue; renderQueueItem (rqIndex); outputModule (rqIndex, omIndex); viewer; app (read only).";
+
+const objectTarget = {
+  target: z
+    .enum(["app", "project", "item", "comp", "layer", "property", "footageSource", "renderQueue", "renderQueueItem", "outputModule", "viewer"])
+    .describe(OBJECT_TARGET_NOTE),
+  ...compTarget,
+  ...layerTarget,
+  itemId: z.number().int().positive().optional().describe("Project item ID (item and footageSource targets)."),
+  itemName: z.string().optional().describe("Project item name."),
+  itemIndex: z.number().int().positive().optional().describe("Project item index."),
+  path: propertyPath.optional().describe("Property path (property target)."),
+  rqIndex: z.number().int().positive().optional().describe("Render Queue item index (from get-render-queue)."),
+  omIndex: z.number().int().positive().optional().describe("Output module index (default 1)."),
+};
+
+const REFERENCE_NOTE =
+  "Values and arguments may refer to objects: {\"$item\": id or name}, {\"$comp\": id or name}, {\"$layer\": id, name or {layerIndex}}, " +
+  "{\"$property\": path} (on the target layer), {\"$file\": path}, {\"$folder\": path}, {\"$enum\": \"BlendingMode.SCREEN\"}, " +
+  "{\"$marker\": {comment, duration}}, {\"$ease\": {speed, influence}}.";
+
+bridgeTool("get-attributes", {
+  title: "Get object attributes",
+  description:
+    "Read every attribute of an After Effects object, and list its methods: e.g. a layer's switches, timing, blending mode, track matte, quality " +
+    "and label; a composition's size, frame rate, duration, background color, motion blur and renderer; footage interpretation; Render Queue " +
+    `settings; project settings. Enum values are shown as names (BlendingMode.SCREEN). ${OBJECT_TARGET_NOTE}`,
+  inputSchema: {
+    ...objectTarget,
+    names: z.array(z.string()).optional().describe("Only these attributes."),
+    includeMethods: z.boolean().optional().describe("Include the list of methods (default true)."),
+  },
+  command: "getAttributes",
+  readOnly: true,
+});
+
+bridgeTool("set-attributes", {
+  title: "Set object attributes",
+  description:
+    "Set attributes on any After Effects object, the same settings a person changes in panels and dialogs. Examples: layer " +
+    "{ blendingMode: 'SCREEN', shy: true, motionBlur: true, threeDLayer: true, inPoint: 1, outPoint: 4, stretch: 50, label: 9, parent: {\"$layer\": \"Null 1\"} }; " +
+    "comp { width: 1080, height: 1920, duration: 15, frameRate: 30, bgColor: [0,0,0], workAreaStart: 0, motionBlur: true }; " +
+    "footageSource { conformFrameRate: 24, loop: 3, alphaMode: 'PREMULTIPLIED' }; item { name: 'Logo', label: 3, parentFolder: {\"$item\": \"Assets\"} }. " +
+    `Enum attributes take names. Returns before/after for each. ${REFERENCE_NOTE} ${OBJECT_TARGET_NOTE}`,
+  inputSchema: {
+    ...objectTarget,
+    attributes: z.record(z.any()).describe("Attribute names and new values."),
+  },
+  command: "setAttributes",
+  idempotent: true,
+});
+
+server.registerTool(
+  "call-method",
+  {
+    title: "Call object method",
+    description:
+      "Call a method of an After Effects object, for actions with no dedicated tool. Examples: item replace({\"$file\": path}) or " +
+      "replaceWithSolid(...), comp duplicate(), layer replaceSource({\"$item\": id}, true), layer applyPreset({\"$file\": path}), " +
+      "property addToMotionGraphicsTemplate({\"$comp\": id}), comp exportAsMotionGraphicsTemplate(true, path), project reduceProject([{\"$item\": id}]), " +
+      "project removeUnusedFootage(), project consolidateFootage(), renderQueueItem duplicate(), outputModule applyTemplate('H.264 - Match Render Settings'), " +
+      "renderQueueItem remove(), renderQueue queueInAME(true). get-attributes lists the methods of any object. " +
+      `${REFERENCE_NOTE} ${OBJECT_TARGET_NOTE}`,
+    inputSchema: {
+      ...objectTarget,
+      method: z.string().describe("Method name."),
+      args: z.array(z.any()).max(12).optional().describe("Arguments in order."),
+      timeoutSeconds: z.number().int().positive().max(86_400).optional().describe("Wait this long for slow methods such as rendering (default 60)."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async ({ timeoutSeconds, ...args }, extra) =>
+    callBridge("callMethod", args, extra as ToolExtra, timeoutSeconds ? timeoutSeconds * 1000 : undefined),
+);
+
+bridgeTool("add-layer", {
+  title: "Add layer",
+  description:
+    "Add any kind of layer: null, camera, light, text, boxText (paragraph text), shape, solid, adjustment, or a project item (footage or precomp). " +
+    "Optionally name it, place it, make it 3D, parent it, set its start time and stack it above or below another layer. " + COMP_NOTE,
+  inputSchema: {
+    ...compTarget,
+    type: z.enum(["null", "camera", "light", "text", "boxText", "shape", "solid", "adjustment", "item"]),
+    name: z.string().optional(),
+    text: z.string().optional().describe("Text for text and boxText layers."),
+    boxSize: z.array(z.number()).length(2).optional().describe("Paragraph box [width, height] for boxText."),
+    lightType: z.enum(["PARALLEL", "SPOT", "POINT", "AMBIENT", "ENVIRONMENT"]).optional().describe("Light type (light layers)."),
+    color: z.array(z.number().min(0).max(1)).length(3).optional().describe("Solid color [r,g,b] 0-1."),
+    width: z.number().int().positive().optional().describe("Solid width (default comp width)."),
+    height: z.number().int().positive().optional().describe("Solid height (default comp height)."),
+    itemId: z.number().int().positive().optional().describe("Project item to add (type item)."),
+    itemName: z.string().optional().describe("Project item to add, by name (type item)."),
+    duration: z.number().positive().optional().describe("Layer duration in seconds (null, solid, adjustment, item)."),
+    startTime: z.number().optional().describe("Start time in seconds."),
+    position: z.array(z.number()).min(2).max(3).optional().describe("Position [x,y] or [x,y,z]."),
+    threeD: z.boolean().optional().describe("Make the layer 3D."),
+    parentLayerId: z.number().int().positive().optional().describe("Parent layer ID."),
+    parentLayerName: z.string().optional().describe("Parent layer name."),
+    placeAbove: z.union([z.number().int().positive(), z.string()]).optional().describe("Put it above this layer (ID or name)."),
+    placeBelow: z.union([z.number().int().positive(), z.string()]).optional().describe("Put it below this layer (ID or name)."),
+  },
+  command: "addLayer",
+});
+
+bridgeTool("set-selection", {
+  title: "Set selection",
+  description:
+    "Do what a person does before using a menu command: open a composition in the viewer, move the playhead, set the work area, " +
+    "select layers, properties and keyframes, or select project items. Pairs with run-menu-command. " + COMP_NOTE,
+  inputSchema: {
+    ...compTarget,
+    layers: z.array(z.union([z.number().int().positive(), z.string()])).optional().describe("Select these layers (IDs or names); others are deselected."),
+    clearLayers: z.boolean().optional().describe("Deselect all layers."),
+    properties: z
+      .array(
+        z.object({
+          layerId: z.number().int().positive().optional(),
+          layerName: z.string().optional(),
+          layerIndex: z.number().int().positive().optional(),
+          path: propertyPath,
+          keyIndices: z.array(z.number().int().positive()).optional().describe("Also select these keyframes."),
+        }),
+      )
+      .optional()
+      .describe("Select these properties (and keyframes)."),
+    timeInSeconds: z.number().optional().describe("Move the playhead."),
+    workAreaStart: z.number().optional(),
+    workAreaDuration: z.number().positive().optional(),
+    openInViewer: z.boolean().optional().describe("Open the composition in the viewer (default true)."),
+    projectItems: z.array(z.union([z.number().int().positive(), z.string()])).optional().describe("Select these project items (IDs or names)."),
+  },
+  command: "setSelection",
+});
+
+bridgeTool("list-fonts", {
+  title: "List fonts",
+  description: "List installed fonts with the PostScript names Source Text needs. Filter with search. After Effects 24+.",
+  inputSchema: {
+    search: z.string().optional().describe("Match family, style or PostScript name, e.g. 'Montserrat Bold'."),
+    limit: z.number().int().positive().max(5000).optional().describe("Maximum fonts returned (default 200)."),
+  },
+  command: "listFonts",
+  readOnly: true,
+});
+
+bridgeTool("get-render-queue", {
+  title: "Get Render Queue",
+  description:
+    "List Render Queue items with status, time span, output files and available templates. Change them with set-attributes or call-method " +
+    "(targets renderQueueItem and outputModule).",
+  inputSchema: {},
+  command: "getRenderQueue",
+  readOnly: true,
+});
 
 // ---------------------------------------------------------------------------
 // Diagnostics and scripting

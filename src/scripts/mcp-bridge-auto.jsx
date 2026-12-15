@@ -2130,7 +2130,10 @@ var READ_ONLY_COMMANDS = {
     getSelection: true,
     findExpressionErrors: true,
     describeComp: true,
-    exportAnimation: true
+    exportAnimation: true,
+    getAttributes: true,
+    listFonts: true,
+    getRenderQueue: true
 };
 
 function getBridgeFolder() {
@@ -4518,6 +4521,614 @@ function closeProject(args) {
     return { status: "success", previousProject: previous, message: "Project closed; After Effects now has an empty untitled project." };
 }
 
+// ---------------------------------------------------------------------------
+// Any object: read and set attributes, call methods (the After Effects object model)
+// ---------------------------------------------------------------------------
+
+// Attributes whose numbers are After Effects enums, so they can be read and set by name.
+var ENUM_ATTRIBUTES = {
+    blendingMode: "BlendingMode",
+    trackMatteType: "TrackMatteType",
+    quality: "LayerQuality",
+    samplingQuality: "LayerSamplingQuality",
+    frameBlendingType: "FrameBlendingType",
+    autoOrient: "AutoOrientType",
+    lightType: "LightType",
+    alphaMode: "AlphaMode",
+    fieldSeparationType: "FieldSeparationType",
+    pulldownPhase: "PulldownPhase",
+    status: "RQItemStatus",
+    logType: "LogType",
+    timeDisplayType: "TimeDisplayType",
+    feetFramesFilmType: "FeetFramesFilmType",
+    framesCountType: "FramesCountType",
+    footageTimecodeDisplayStartType: "FootageTimecodeDisplayStartType",
+    gpuAccelType: "GpuAccelType",
+    toolType: "ToolType",
+    propertyValueType: "PropertyValueType",
+    propertyType: "PropertyType"
+};
+
+// Methods that could lose work without the safeguards of the dedicated tools.
+var BLOCKED_METHODS = { project: { close: "use close-project", save: "use save-project" } };
+
+function enumObjectByName(name) {
+    try {
+        return $.global[name] || null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function enumKeyFor(enumObject, value) {
+    try {
+        var names = enumObject.reflect.properties;
+        for (var i = 0; i < names.length; i++) {
+            var key = names[i].name;
+            if (key !== "reflect" && key !== "__proto__" && enumObject[key] === value) {
+                return key;
+            }
+        }
+    } catch (e) {}
+    return null;
+}
+
+function parseEnumValue(attributeName, value) {
+    if (typeof value !== "string") {
+        return { matched: false };
+    }
+    var dot = value.indexOf(".");
+    var enumName = dot > 0 ? value.substring(0, dot) : ENUM_ATTRIBUTES[attributeName];
+    var key = dot > 0 ? value.substring(dot + 1) : value;
+    if (!enumName) {
+        return { matched: false };
+    }
+    var enumObject = enumObjectByName(enumName);
+    if (!enumObject) {
+        return { matched: false };
+    }
+    var normalized = String(key).toUpperCase().replace(/[\s-]+/g, "_");
+    if (enumObject[normalized] !== undefined) {
+        return { matched: true, value: enumObject[normalized] };
+    }
+    if (dot > 0 || ENUM_ATTRIBUTES[attributeName]) {
+        throw new Error("'" + value + "' is not a value of " + enumName + ". Valid: " + listEnumKeys(enumObject).join(", "));
+    }
+    return { matched: false };
+}
+
+function listEnumKeys(enumObject) {
+    var keys = [];
+    try {
+        var names = enumObject.reflect.properties;
+        for (var i = 0; i < names.length; i++) {
+            if (names[i].name !== "reflect" && names[i].name !== "__proto__") {
+                keys.push(names[i].name);
+            }
+        }
+    } catch (e) {}
+    return keys;
+}
+
+function resolveProjectItem(args) {
+    var item = null;
+    if (hasValue(args.itemId)) {
+        item = app.project.itemByID(Number(args.itemId));
+    } else if (hasValue(args.itemName)) {
+        for (var i = 1; i <= app.project.numItems; i++) {
+            if (app.project.item(i).name === args.itemName) {
+                item = app.project.item(i);
+                break;
+            }
+        }
+    } else if (hasValue(args.itemIndex)) {
+        item = app.project.item(Number(args.itemIndex));
+    }
+    if (!item) {
+        throw new Error("Project item not found. Give itemId, itemName or itemIndex (see get-project-info).");
+    }
+    return item;
+}
+
+function resolveObjectTarget(args) {
+    var kind = args.target;
+    var rq;
+    switch (kind) {
+        case "app":
+            return app;
+        case "project":
+            return app.project;
+        case "item":
+            return resolveProjectItem(args);
+        case "comp":
+            return resolveComp(args);
+        case "layer":
+            return resolveLayer(resolveComp(args), args, true);
+        case "property":
+            return resolveTargetProperty(args).property;
+        case "renderQueue":
+            return app.project.renderQueue;
+        case "renderQueueItem":
+            rq = app.project.renderQueue;
+            if (!hasValue(args.rqIndex) || args.rqIndex < 1 || args.rqIndex > rq.numItems) {
+                throw new Error("rqIndex must be between 1 and " + rq.numItems + ".");
+            }
+            return rq.item(Number(args.rqIndex));
+        case "outputModule":
+            rq = app.project.renderQueue;
+            if (!hasValue(args.rqIndex) || args.rqIndex < 1 || args.rqIndex > rq.numItems) {
+                throw new Error("rqIndex must be between 1 and " + rq.numItems + ".");
+            }
+            return rq.item(Number(args.rqIndex)).outputModule(hasValue(args.omIndex) ? Number(args.omIndex) : 1);
+        case "footageSource":
+            var footage = resolveProjectItem(args);
+            if (!(footage instanceof FootageItem)) {
+                throw new Error("'" + footage.name + "' is not footage.");
+            }
+            return footage.mainSource;
+        case "viewer":
+            if (!app.activeViewer) {
+                throw new Error("No viewer is active.");
+            }
+            return app.activeViewer;
+        default:
+            throw new Error("Unknown target '" + kind + "'.");
+    }
+}
+
+function isItemObject(v) {
+    return v instanceof CompItem || v instanceof FootageItem || v instanceof FolderItem;
+}
+
+function isLayerObject(v) {
+    return v instanceof AVLayer || v instanceof TextLayer || v instanceof ShapeLayer || v instanceof CameraLayer || v instanceof LightLayer;
+}
+
+function isPropertyObject(v) {
+    return v instanceof Property || v instanceof PropertyGroup || v instanceof MaskPropertyGroup;
+}
+
+function summarizeValue(value, attributeName, depth) {
+    if (value === undefined || value === null) {
+        return null;
+    }
+    var type = typeof value;
+    if (type === "number" && attributeName && ENUM_ATTRIBUTES[attributeName]) {
+        var enumObject = enumObjectByName(ENUM_ATTRIBUTES[attributeName]);
+        var key = enumObject ? enumKeyFor(enumObject, value) : null;
+        return key ? ENUM_ATTRIBUTES[attributeName] + "." + key : value;
+    }
+    if (type === "number" || type === "string" || type === "boolean") {
+        return value;
+    }
+    if (type === "function") {
+        return undefined;
+    }
+    if (value instanceof Array) {
+        var list = [];
+        for (var i = 0; i < value.length && i < 100; i++) {
+            list.push(summarizeValue(value[i], null, (depth || 0) + 1));
+        }
+        return list;
+    }
+    try {
+        if (value instanceof File || value instanceof Folder) {
+            return { file: value.fsName };
+        }
+        if (isItemObject(value)) {
+            return { item: { id: value.id, name: value.name, type: itemTypeName(value) } };
+        }
+        if (isLayerObject(value)) {
+            return { layer: layerSummary(value) };
+        }
+        if (isPropertyObject(value)) {
+            return { property: { name: value.name, matchName: value.matchName, path: propertyPathOf(value) } };
+        }
+        if (value === app.project) {
+            return { project: currentProjectSummary() };
+        }
+    } catch (e) {}
+    if ((depth || 0) < 1) {
+        try {
+            var text = JSON.stringify(value);
+            if (text && text.length < 2000) {
+                return JSON.parse(text);
+            }
+        } catch (e2) {}
+    }
+    var str = String(value);
+    return str.length > 300 ? str.substring(0, 300) + "..." : str;
+}
+
+// Arguments for set-attributes and call-method may refer to After Effects objects.
+function resolveArgument(arg, baseArgs) {
+    if (arg === null || typeof arg !== "object" || arg instanceof Array) {
+        if (arg instanceof Array) {
+            var list = [];
+            for (var i = 0; i < arg.length; i++) {
+                list.push(resolveArgument(arg[i], baseArgs));
+            }
+            return list;
+        }
+        return arg;
+    }
+    if (arg.hasOwnProperty("$item")) {
+        var ref = arg.$item;
+        return resolveProjectItem(typeof ref === "number" ? { itemId: ref } : { itemName: ref });
+    }
+    if (arg.hasOwnProperty("$comp")) {
+        var compRef = arg.$comp;
+        return resolveComp(typeof compRef === "number" ? { compId: compRef } : { compName: compRef });
+    }
+    if (arg.hasOwnProperty("$layer")) {
+        var layerRef = arg.$layer;
+        var layerArgs = typeof layerRef === "number" ? { layerId: layerRef } : (typeof layerRef === "string" ? { layerName: layerRef } : layerRef);
+        var compArgs = {};
+        var k;
+        for (k in baseArgs) { if (baseArgs.hasOwnProperty(k) && /^comp/.test(k)) { compArgs[k] = baseArgs[k]; } }
+        for (k in layerArgs) { if (layerArgs.hasOwnProperty(k)) { compArgs[k] = layerArgs[k]; } }
+        return resolveLayer(resolveComp(compArgs), compArgs, true);
+    }
+    if (arg.hasOwnProperty("$property")) {
+        var propArgs = {};
+        for (var p in baseArgs) { if (baseArgs.hasOwnProperty(p) && /^(comp|layer)/.test(p)) { propArgs[p] = baseArgs[p]; } }
+        propArgs.path = arg.$property;
+        return resolveTargetProperty(propArgs).property;
+    }
+    if (arg.hasOwnProperty("$file")) {
+        return new File(arg.$file);
+    }
+    if (arg.hasOwnProperty("$folder")) {
+        return new Folder(arg.$folder);
+    }
+    if (arg.hasOwnProperty("$enum")) {
+        var parsed = parseEnumValue("", String(arg.$enum));
+        if (!parsed.matched) {
+            throw new Error("Unknown enum value " + arg.$enum + "; write it as EnumName.VALUE, e.g. BlendingMode.SCREEN.");
+        }
+        return parsed.value;
+    }
+    if (arg.hasOwnProperty("$marker")) {
+        var spec = arg.$marker || {};
+        var marker = new MarkerValue(spec.comment || "");
+        if (hasValue(spec.duration)) { marker.duration = Number(spec.duration); }
+        if (hasValue(spec.chapter)) { marker.chapter = spec.chapter; }
+        if (hasValue(spec.url)) { marker.url = spec.url; }
+        if (hasValue(spec.label)) { marker.label = Number(spec.label); }
+        return marker;
+    }
+    if (arg.hasOwnProperty("$ease")) {
+        return new KeyframeEase(Number(arg.$ease.speed || 0), Number(arg.$ease.influence || 33.333));
+    }
+    return arg;
+}
+
+function reflectNames(obj, kind) {
+    var names = [];
+    try {
+        var list = kind === "methods" ? obj.reflect.methods : obj.reflect.properties;
+        for (var i = 0; i < list.length; i++) {
+            var name = list[i].name;
+            if (name !== "reflect" && name !== "__proto__" && name !== "constructor" && name.charAt(0) !== "_") {
+                names.push(name);
+            }
+        }
+    } catch (e) {}
+    return names;
+}
+
+function objectLabel(obj, kind) {
+    try {
+        if (isLayerObject(obj)) { return { kind: kind, layer: layerSummary(obj) }; }
+        if (isItemObject(obj)) { return { kind: kind, item: { id: obj.id, name: obj.name, type: itemTypeName(obj) } }; }
+        if (isPropertyObject(obj)) { return { kind: kind, property: { name: obj.name, path: propertyPathOf(obj) } }; }
+    } catch (e) {}
+    return { kind: kind };
+}
+
+function getAttributes(args) {
+    var obj = resolveObjectTarget(args);
+    var names = (args.names instanceof Array && args.names.length) ? args.names : reflectNames(obj, "properties");
+    var attributes = {};
+    var unreadable = [];
+    for (var i = 0; i < names.length; i++) {
+        var name = names[i];
+        try {
+            var value = obj[name];
+            if (typeof value === "function") {
+                continue;
+            }
+            var summary = summarizeValue(value, name, 0);
+            if (summary !== undefined) {
+                attributes[name] = summary;
+            }
+        } catch (e) {
+            unreadable.push(name);
+        }
+    }
+    var result = { status: "success", target: objectLabel(obj, args.target), attributes: attributes };
+    if (unreadable.length) {
+        result.unreadable = unreadable;
+    }
+    if (args.includeMethods !== false) {
+        result.methods = reflectNames(obj, "methods");
+    }
+    return result;
+}
+
+function setAttributes(args) {
+    if (args.target === "app") {
+        throw new Error("Application attributes cannot be set here.");
+    }
+    if (!args.attributes || typeof args.attributes !== "object") {
+        throw new Error("attributes must be an object, e.g. { \"blendingMode\": \"SCREEN\", \"shy\": true }.");
+    }
+    var obj = resolveObjectTarget(args);
+    var known = {};
+    var props = reflectNames(obj, "properties");
+    for (var i = 0; i < props.length; i++) {
+        known[props[i]] = true;
+    }
+    var changed = {};
+    var failed = [];
+    for (var name in args.attributes) {
+        if (!args.attributes.hasOwnProperty(name)) {
+            continue;
+        }
+        try {
+            if (!known[name] && obj[name] === undefined) {
+                throw new Error("no such attribute");
+            }
+            var raw = args.attributes[name];
+            var enumValue = parseEnumValue(name, raw);
+            var value = enumValue.matched ? enumValue.value : resolveArgument(raw, args);
+            var before = summarizeValue(obj[name], name, 0);
+            obj[name] = value;
+            changed[name] = { before: before, after: summarizeValue(obj[name], name, 0) };
+        } catch (e) {
+            failed.push({ attribute: name, error: e.toString() });
+        }
+    }
+    var result = { status: failed.length && !hasKeys(changed) ? "error" : "success", target: objectLabel(obj, args.target), changed: changed };
+    if (failed.length) {
+        result.failed = failed;
+        result.message = failed.length + " attribute(s) were not set" + (props.length ? ". Settable names come from get-attributes." : ".");
+    }
+    return result;
+}
+
+function callMethod(args) {
+    if (args.target === "app") {
+        throw new Error("Application methods are not available here; use run-menu-command or the dedicated tools.");
+    }
+    if (!hasValue(args.method)) {
+        throw new Error("method is required (see the methods list from get-attributes).");
+    }
+    var blocked = BLOCKED_METHODS[args.target] && BLOCKED_METHODS[args.target][args.method];
+    if (blocked) {
+        throw new Error("'" + args.method + "' is not available here: " + blocked + ".");
+    }
+    var obj = resolveObjectTarget(args);
+    var fn = obj[args.method];
+    if (typeof fn !== "function") {
+        throw new Error("'" + args.method + "' is not a method of this " + args.target + ". Methods: " + reflectNames(obj, "methods").join(", "));
+    }
+    var callArgs = resolveArgument(args.args instanceof Array ? args.args : [], args);
+    var value;
+    switch (callArgs.length) {
+        case 0: value = obj[args.method](); break;
+        case 1: value = obj[args.method](callArgs[0]); break;
+        case 2: value = obj[args.method](callArgs[0], callArgs[1]); break;
+        case 3: value = obj[args.method](callArgs[0], callArgs[1], callArgs[2]); break;
+        case 4: value = obj[args.method](callArgs[0], callArgs[1], callArgs[2], callArgs[3]); break;
+        case 5: value = obj[args.method](callArgs[0], callArgs[1], callArgs[2], callArgs[3], callArgs[4]); break;
+        case 6: value = obj[args.method](callArgs[0], callArgs[1], callArgs[2], callArgs[3], callArgs[4], callArgs[5]); break;
+        default: value = fn.apply(obj, callArgs);
+    }
+    return { status: "success", target: objectLabel(obj, args.target), method: args.method, returned: summarizeValue(value, null, 0) };
+}
+
+// ---------------------------------------------------------------------------
+// Layers of every kind, selection, fonts, render queue
+// ---------------------------------------------------------------------------
+
+function addLayer(args) {
+    var comp = resolveComp(args);
+    var type = args.type;
+    var name = hasValue(args.name) ? String(args.name) : null;
+    var center = [comp.width / 2, comp.height / 2];
+    var duration = hasValue(args.duration) ? Number(args.duration) : comp.duration;
+    var layer;
+    switch (type) {
+        case "null":
+            layer = comp.layers.addNull(duration);
+            break;
+        case "camera":
+            layer = comp.layers.addCamera(name || "Camera", center);
+            break;
+        case "light":
+            layer = comp.layers.addLight(name || "Light", center);
+            if (hasValue(args.lightType)) {
+                layer.lightType = parseEnumValue("lightType", args.lightType).value;
+            }
+            break;
+        case "text":
+            layer = comp.layers.addText(hasValue(args.text) ? String(args.text) : "");
+            break;
+        case "boxText":
+            var box = (args.boxSize instanceof Array) ? args.boxSize : [comp.width * 0.8, comp.height * 0.5];
+            layer = comp.layers.addBoxText(box, hasValue(args.text) ? String(args.text) : "");
+            break;
+        case "shape":
+            layer = comp.layers.addShape();
+            break;
+        case "solid":
+        case "adjustment":
+            var color = (args.color instanceof Array) ? args.color : (type === "adjustment" ? [1, 1, 1] : [0.5, 0.5, 0.5]);
+            layer = comp.layers.addSolid(color, name || (type === "adjustment" ? "Adjustment Layer" : "Solid"),
+                hasValue(args.width) ? Number(args.width) : comp.width,
+                hasValue(args.height) ? Number(args.height) : comp.height,
+                comp.pixelAspect, duration);
+            if (type === "adjustment") {
+                layer.adjustmentLayer = true;
+            }
+            break;
+        case "item":
+            var item = resolveProjectItem(args);
+            layer = hasValue(args.duration) ? comp.layers.add(item, duration) : comp.layers.add(item);
+            break;
+        default:
+            throw new Error("type must be null, camera, light, text, boxText, shape, solid, adjustment or item.");
+    }
+    if (name && type !== "camera" && type !== "light") {
+        layer.name = name;
+    }
+    if (hasValue(args.startTime)) {
+        layer.startTime = Number(args.startTime);
+    }
+    if (args.threeD && type !== "camera" && type !== "light") {
+        layer.threeDLayer = true;
+    }
+    if (args.position instanceof Array) {
+        layer.property("ADBE Transform Group").property("ADBE Position").setValue(args.position);
+    }
+    if (hasValue(args.parentLayerId) || hasValue(args.parentLayerName)) {
+        layer.parent = resolveLayer(comp, { layerId: args.parentLayerId, layerName: args.parentLayerName }, true);
+    }
+    if (hasValue(args.placeAbove) || hasValue(args.placeBelow)) {
+        var anchor = resolveLayer(comp, typeof (args.placeAbove || args.placeBelow) === "number"
+            ? { layerId: args.placeAbove || args.placeBelow } : { layerName: args.placeAbove || args.placeBelow }, true);
+        if (hasValue(args.placeAbove)) { layer.moveBefore(anchor); } else { layer.moveAfter(anchor); }
+    }
+    var result = { status: "success", composition: compSummary(comp), layer: layerSummary(layer) };
+    result.layer.type = layerTypeName(layer);
+    return result;
+}
+
+function setSelection(args) {
+    var result = { status: "success" };
+    var i;
+    if (args.projectItems instanceof Array) {
+        for (i = 1; i <= app.project.numItems; i++) {
+            app.project.item(i).selected = false;
+        }
+        for (i = 0; i < args.projectItems.length; i++) {
+            var ref = args.projectItems[i];
+            resolveProjectItem(typeof ref === "number" ? { itemId: ref } : { itemName: ref }).selected = true;
+        }
+        result.projectItems = args.projectItems.length;
+    }
+    var needsComp = args.layers || args.properties || hasValue(args.timeInSeconds) || args.openInViewer ||
+        hasValue(args.workAreaStart) || hasValue(args.workAreaDuration) || args.clearLayers;
+    if (!needsComp) {
+        return result;
+    }
+    var comp = resolveComp(args);
+    result.composition = compSummary(comp);
+    if (args.openInViewer !== false) {
+        try { comp.openInViewer(); } catch (e) {}
+    }
+    if (hasValue(args.timeInSeconds)) {
+        comp.time = Number(args.timeInSeconds);
+        result.currentTime = comp.time;
+    }
+    if (hasValue(args.workAreaStart)) {
+        comp.workAreaStart = Number(args.workAreaStart);
+    }
+    if (hasValue(args.workAreaDuration)) {
+        comp.workAreaDuration = Number(args.workAreaDuration);
+    }
+    if (args.layers instanceof Array || args.clearLayers) {
+        for (i = 1; i <= comp.numLayers; i++) {
+            comp.layer(i).selected = false;
+        }
+        var selected = [];
+        var refs = args.layers || [];
+        for (i = 0; i < refs.length; i++) {
+            var layer = resolveLayer(comp, typeof refs[i] === "number" ? { layerId: refs[i] } : { layerName: refs[i] }, true);
+            layer.selected = true;
+            selected.push(layer.name);
+        }
+        result.selectedLayers = selected;
+    }
+    if (args.properties instanceof Array) {
+        var props = [];
+        for (i = 0; i < args.properties.length; i++) {
+            var spec = args.properties[i];
+            var propArgs = { compId: comp.id, layerId: spec.layerId, layerName: spec.layerName, layerIndex: spec.layerIndex, path: spec.path };
+            var prop = resolveTargetProperty(propArgs).property;
+            prop.selected = true;
+            if (spec.keyIndices instanceof Array && !isGroupProperty(prop)) {
+                for (var k = 0; k < spec.keyIndices.length; k++) {
+                    prop.setSelectedAtKey(Number(spec.keyIndices[k]), true);
+                }
+            }
+            props.push(propertyPathOf(prop));
+        }
+        result.selectedProperties = props;
+    }
+    return result;
+}
+
+function listFonts(args) {
+    if (!app.fonts) {
+        throw new Error("Listing fonts needs After Effects 24.0 or later.");
+    }
+    var search = hasValue(args.search) ? String(args.search).toLowerCase() : null;
+    var limit = hasValue(args.limit) ? Number(args.limit) : 200;
+    var fonts = [];
+    var total = 0;
+    var groups = app.fonts.allFonts;
+    for (var g = 0; g < groups.length; g++) {
+        var group = groups[g];
+        for (var f = 0; f < group.length; f++) {
+            var font = group[f];
+            var entry = { postScriptName: font.postScriptName, family: font.familyName, style: font.styleName };
+            var haystack = (entry.postScriptName + " " + entry.family + " " + entry.style).toLowerCase();
+            if (search && haystack.indexOf(search) < 0) {
+                continue;
+            }
+            total++;
+            if (fonts.length < limit) {
+                fonts.push(entry);
+            }
+        }
+    }
+    return { status: "success", matched: total, returned: fonts.length, fonts: fonts,
+        note: "Use postScriptName as the font in Source Text (set-property)." };
+}
+
+function getRenderQueue(args) {
+    var rq = app.project.renderQueue;
+    var items = [];
+    for (var i = 1; i <= rq.numItems; i++) {
+        var item = rq.item(i);
+        var entry = {
+            rqIndex: i,
+            composition: compSummary(item.comp),
+            status: summarizeValue(item.status, "status", 0),
+            render: item.render,
+            startTime: item.timeSpanStart,
+            duration: item.timeSpanDuration,
+            outputModules: []
+        };
+        try { entry.elapsedSeconds = item.elapsedSeconds; } catch (e) {}
+        for (var m = 1; m <= item.numOutputModules; m++) {
+            var om = item.outputModule(m);
+            var omEntry = { omIndex: m, name: om.name };
+            try { omEntry.file = om.file ? om.file.fsName : null; } catch (e2) {}
+            entry.outputModules.push(omEntry);
+        }
+        try {
+            entry.renderSettingsTemplates = item.templates;
+            entry.outputModuleTemplates = item.numOutputModules ? item.outputModule(1).templates : [];
+        } catch (e3) {}
+        items.push(entry);
+    }
+    return { status: "success", rendering: rq.rendering, numItems: rq.numItems, items: items,
+        note: "Change items with set-attributes / call-method (target renderQueueItem or outputModule), e.g. applyTemplate or file." };
+}
+
 var COMMANDS = {
     ping: ping,
     getProjectInfo: getProjectInfo,
@@ -4574,7 +5185,14 @@ var COMMANDS = {
     copyAnimation: copyAnimation,
     newProject: newProject,
     openProject: openProject,
-    closeProject: closeProject
+    closeProject: closeProject,
+    getAttributes: getAttributes,
+    setAttributes: setAttributes,
+    callMethod: callMethod,
+    addLayer: addLayer,
+    setSelection: setSelection,
+    listFonts: listFonts,
+    getRenderQueue: getRenderQueue
 };
 
 // Commands that manage their own undo steps (they must not run inside another undo group).

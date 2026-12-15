@@ -74,6 +74,9 @@ before(async () => {
       case "setProperty":
       case "applyAnimation":
       case "importFootage":
+      case "setAttributes":
+      case "callMethod":
+      case "addLayer":
       case "newProject":
       case "saveProject":
       case "batch":
@@ -108,7 +111,7 @@ after(async () => {
 test("lists the consolidated tool set", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  for (const expected of ["new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "render-frame-preview", "get-layers", "import-footage", "add-to-render-queue", "check-bridge"]) {
+  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "render-frame-preview", "get-layers", "import-footage", "add-to-render-queue", "check-bridge"]) {
     assert.ok(names.includes(expected), `missing ${expected}`);
   }
   for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation"]) {
@@ -208,6 +211,25 @@ test("new-project and save-project pass resolved paths", async () => {
   }
   const open = await client.callTool({ name: "open-project", arguments: { filePath: "~/missing-project-12345.aep" } });
   assert.equal(open.isError, true);
+});
+
+test("object tools pass targets, references and enums through", async () => {
+  const set = parse(await client.callTool({
+    name: "set-attributes",
+    arguments: { target: "layer", layerName: "Box", attributes: { blendingMode: "SCREEN", parent: { $layer: "Null 1" } } },
+  }));
+  assert.deepEqual(set.echo.attributes, { blendingMode: "SCREEN", parent: { $layer: "Null 1" } });
+  assert.equal(set.echo.target, "layer");
+  const call = parse(await client.callTool({
+    name: "call-method",
+    arguments: { target: "item", itemId: 4, method: "replace", args: [{ $file: "C:/x.mov" }], timeoutSeconds: 5 },
+  }));
+  assert.equal(call.echo.method, "replace");
+  assert.equal(call.echo.timeoutSeconds, undefined, "the timeout stays on the server");
+  const bad = await client.callTool({ name: "set-attributes", arguments: { target: "nonsense", attributes: {} } });
+  assert.equal(bad.isError, true, "unknown targets are rejected by the schema");
+  const layer = parse(await client.callTool({ name: "add-layer", arguments: { type: "camera", name: "Cam" } }));
+  assert.equal(layer.echo.type, "camera");
 });
 
 test("bridge errors are reported with isError", async () => {

@@ -11,6 +11,7 @@ Control Adobe After Effects from an AI assistant through MCP. A small bridge pan
 
 ## Highlights
 
+- **Do what a person can do.** Read and change the settings of any object (layers, compositions, footage, project, Render Queue), call After Effects' own functions, add any kind of layer, select things and run any menu command.
 - **Reach anything on a layer.** Read a layer's full property tree and set any property by path: transform, effects, masks, text, shape contents, layer styles, 3D and material options.
 - **Full keyframe control.** Keyframes with easing, interpolation, spatial tangents and roving; edit, delete or retime existing keys.
 - **Sees its own work.** Renders frames as images, and previews a change (before/after) without keeping it.
@@ -154,6 +155,20 @@ Start with `describe-comp` to get an overview, or `get-selection` when you mean 
 | `run-menu-command` | Run any menu command by name, after selecting layers |
 | `batch` | Many commands in one call and one undo step |
 
+### Any object
+
+| Tool | What it does |
+|---|---|
+| `get-attributes` | Every setting of a project, item, composition, layer, property, footage interpretation, Render Queue item or output module, plus its methods |
+| `set-attributes` | Change those settings: layer switches, timing, blending mode, track matte, label, parent; comp size, duration, frame rate; footage frame rate, alpha, loop; and more. Enum values by name |
+| `call-method` | Call any method of those objects: replace footage, duplicate comps, export Motion Graphics Templates, reduce or consolidate the project, apply output templates, send to Media Encoder |
+| `add-layer` | Nulls, cameras, lights, point or paragraph text, shapes, solids, adjustment layers, footage or precomps |
+| `set-selection` | Open a comp in the viewer, move the playhead, set the work area, select layers, properties, keyframes or project items |
+| `list-fonts` | Installed fonts with PostScript names for Source Text (AE 24+) |
+| `get-render-queue` | Render Queue items, status, outputs and templates |
+
+Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp": ...}`, `{"$layer": ...}`, `{"$property": path}`, `{"$file": path}`, `{"$enum": "BlendingMode.SCREEN"}`, `{"$marker": {...}}`, `{"$ease": {...}}`.
+
 ### Previews and undo
 
 | Tool | What it does |
@@ -217,6 +232,8 @@ Start with `describe-comp` to get an overview, or `get-selection` when you mean 
 **Audio to markers:** `get-audio-info` → `analyze-audio-waveform` with the `sourceFilePath` → `add-markers-bulk` with the returned `peakTimes`.
 
 **Animate a shape:** `create-shape-layer` → `add-property` (e.g. `ADBE Vector Filter - Trim`) → `set-property` with `keyframes` and `keyframeOptions: { easyEase: true }` → `render-frame-preview` to check.
+
+**Anything without a dedicated tool:** `get-attributes` on the object to see its settings and methods → `set-attributes` or `call-method`. For menu-only features, `set-selection` then `run-menu-command`.
 
 **Try options:** `try-change` with two or three variations, compare the frames, then run the winner with `keep: true`.
 
