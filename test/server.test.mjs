@@ -105,7 +105,11 @@ before(async () => {
       case "setCompSettings":
       case "testExpression":
       case "drawShapes":
+      case "addCaptions":
+      case "addTimedMarkers":
         return { status: "success", echo: args };
+      case "getMediaSource":
+        return { status: "success", filePath: path.join(bridgeDir, "clip.mp4"), comp: { id: 7, name: "Main" }, layer: { id: 3, name: "clip.mp4", startTime: 2, stretch: 100 } };
       case "applyTrack":
         return { status: "success", mode: args.mode, tracks: args.tracks };
       case "getAttributes":
@@ -142,7 +146,7 @@ after(async () => {
 test("lists the consolidated tool set", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "preview", "screenshot", "set-comp-settings", "setup-3d", "expression", "draw", "roto-mask", "track", "import-footage", "add-to-render-queue", "check-bridge"]) {
+  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "preview", "screenshot", "set-comp-settings", "setup-3d", "expression", "draw", "roto-mask", "track", "get-subtitles", "detect-beats", "import-footage", "add-to-render-queue", "check-bridge"]) {
     assert.ok(names.includes(expected), `missing ${expected}`);
   }
   for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation", "render-frame-preview", "get-layers", "run-script", "create-text-layer", "setLayerKeyframe"]) {
@@ -317,6 +321,28 @@ test("set-comp-settings passes settings through", async () => {
   const result = await client.callTool({ name: "set-comp-settings", arguments: { compName: "Main", width: 1080, height: 1920, frameRate: 30 } });
   assert.ok(!result.isError, JSON.stringify(result));
   assert.equal(parse(result).echo.width, 1080);
+});
+
+test("get-subtitles reads a sidecar SRT for a layer and adds captions in its comp", async () => {
+  fs.writeFileSync(path.join(bridgeDir, "clip.mp4"), "not really a video");
+  fs.writeFileSync(path.join(bridgeDir, "clip.en.srt"), "1\n00:00:00,500 --> 00:00:02,000\nHello world\n\n2\n00:00:02,500 --> 00:00:04,000\nSecond cue\n");
+  const result = await client.callTool({ name: "get-subtitles", arguments: { layerName: "clip.mp4", apply: { mode: "captions" } } });
+  assert.ok(!result.isError, JSON.stringify(result));
+  const data = parse(result);
+  assert.equal(data.source, "sidecar");
+  assert.equal(data.cueCount, 2);
+  assert.deepEqual(data.cues[0], [0.5, 2, "Hello world"]);
+  assert.equal(data.applied.echo.layerId, 3);
+  assert.equal(data.applied.echo.timeBase, "source");
+  assert.equal(data.applied.echo.cues.length, 2);
+});
+
+test("get-subtitles needs a file or a layer", async () => {
+  const result = await client.callTool({ name: "get-subtitles", arguments: {} });
+  assert.equal(result.isError, true);
+  const missing = await client.callTool({ name: "detect-beats", arguments: { filePath: path.join(bridgeDir, "nope.wav") } });
+  assert.equal(missing.isError, true);
+  assert.match(parse(missing).message, /not found/);
 });
 
 test("analyze-audio-waveform reports a missing file as an error", async () => {

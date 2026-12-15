@@ -10,6 +10,7 @@
   "files": [
     "build",
     "install-bridge.js",
+    "setup-media.js",
     "LICENSE",
     "README.md"
   ],
@@ -17,11 +18,12 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc && copyfiles -u 1 \"src/scripts/**/*.jsx\" build",
+    "build": "tsc && copyfiles -u 1 \"src/scripts/**/*.jsx\" \"src/scripts/**/*.py\" build",
     "start": "node build/index.js",
     "install-bridge": "node install-bridge.js",
     "test": "npm run build && node --test",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "setup-media": "node setup-media.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

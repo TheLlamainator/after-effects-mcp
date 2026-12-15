@@ -22,6 +22,7 @@ import { WavError, analyzeWav } from "./wav.js";
 import { EXPRESSION_PRESETS, expressionPreset } from "./expressions.js";
 import { type Rgba, contactSheet, decodePng, drawGrid, drawMarkers, encodePng, resizeToWidth, toGray } from "./image.js";
 import { type GrayFrame, trackPoints } from "./tracker.js";
+import { type Cue, MediaError, type Segment, type Word, buildCues, extractAudio, extractSubtitleStream, findSidecars, formatSrt, parseSubtitles, probe, runHelper } from "./media.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = "2.1.0";
@@ -36,6 +37,7 @@ Property paths: array from the layer down of matchNames, names or 1-based indexe
 Values: numbers; arrays for multi-dimensional; colors [r,g,b] 0-1; paths {vertices,inTangents?,outTangents?,closed?}; Source Text "text" or {text,font,fontSize,fillColor,strokeColor,strokeWidth,tracking,leading,justification}; markers {comment,duration}.
 Object targets (get/set-attributes, call-method): project, item(itemId|itemName|itemIndex), comp, layer, property(+path), footageSource, renderQueue, renderQueueItem(rqIndex), outputModule(rqIndex,omIndex), viewer, app(read).
 References in values/args: {"$item":id|name} {"$comp":..} {"$layer":id|name} {"$property":path} {"$file":path} {"$folder":path} {"$enum":"BlendingMode.SCREEN"} {"$marker":{..}} {"$ease":{speed,influence}}. Enum attributes accept names ("SCREEN").
+Media: after import-footage, get-subtitles gives timed text (sidecar, embedded or local speech-to-text) and detect-beats gives tempo/beats for cutting to music.
 Workflow: describe-comp to orient; get-selection for "this"; preview (or screenshot) to see results; batch for many steps; try-change to compare options. Image coordinates x scale = comp pixels.`;
 
 const server = new McpServer({ name: "AfterEffectsServer", version: VERSION }, { instructions: INSTRUCTIONS });
@@ -76,7 +78,7 @@ function textResult(value: unknown, isError = false): CallToolResult {
 }
 
 function errorResult(error: unknown): CallToolResult {
-  const message = error instanceof BridgeError || error instanceof WavError ? error.message : String(error);
+  const message = error instanceof BridgeError || error instanceof WavError || error instanceof MediaError ? error.message : String(error);
   return textResult({ status: "error", message }, true);
 }
 
@@ -330,6 +332,11 @@ Use list-available-effects to search every effect installed (including third-par
 
 ## Effect templates (apply-effect-template)
 ${EFFECT_TEMPLATES.join(", ")}
+
+## Subtitles and beats
+- get-subtitles: sidecar .srt/.vtt, embedded subtitle tracks, or local speech-to-text with word timings; writes an .srt and can add a caption layer or markers.
+- detect-beats: tempo, beats, downbeats and onsets; can add markers to cut or animate on the beat.
+- Speech-to-text and beats need the optional Python tools: npm run setup-media.
 
 ## Audio to markers
 get-audio-info → analyze-audio-waveform (sourceFilePath) → add-markers-bulk (peakTimes).
@@ -2012,6 +2019,317 @@ server.registerTool(
       return { content };
     } catch (error) {
       return errorResult(error);
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Subtitles and beats
+// ---------------------------------------------------------------------------
+
+const mediaSource = {
+  filePath: z.string().optional().describe("Media file; or give a footage layer / itemId"),
+  ...compTarget,
+  ...layerTarget,
+  itemId: z.number().int().optional(),
+  itemName: z.string().optional(),
+};
+
+interface MediaInfo {
+  filePath: string;
+  layer?: { id: number; name: string; startTime: number; stretch: number };
+  comp?: { id: number; name: string };
+}
+
+/** The media file: a path, or the source of a footage layer or project item (asks After Effects). */
+async function resolveMedia(args: Record<string, unknown>): Promise<MediaInfo> {
+  if (typeof args.filePath === "string") {
+    const filePath = resolveUserPath(args.filePath);
+    if (!fs.existsSync(filePath)) throw new MediaError(`File not found: ${filePath}`);
+    return { filePath };
+  }
+  const has = (k: string) => args[k] !== undefined;
+  if (!["layerId", "layerName", "layerIndex", "itemId", "itemName"].some(has)) {
+    throw new MediaError("Give filePath, a footage layer (layerId/layerName) or itemId/itemName.");
+  }
+  const res = await sendCommand("getMediaSource", args);
+  if (res.isError) throw new MediaError(String((res.data as { message?: string }).message ?? "Could not find the media."));
+  const info = res.data as unknown as MediaInfo;
+  if (!fs.existsSync(info.filePath)) throw new MediaError(`The footage file is missing: ${info.filePath}`);
+  return info;
+}
+
+/** Where AE should put markers/captions: the layer the media came from, or the given/active comp. */
+function placement(args: Record<string, unknown>, media: MediaInfo): Record<string, unknown> {
+  if (media.layer && media.comp) return { compId: media.comp.id, layerId: media.layer.id, timeBase: "source" };
+  return { compId: args.compId, compName: args.compName, compIndex: args.compIndex, timeBase: "comp" };
+}
+
+function helperProgress(extra: ToolExtra | undefined, label: string) {
+  const token = extra?._meta?.progressToken;
+  if (token === undefined || !extra) return undefined;
+  let last = 0;
+  return (p: { done?: number; total?: number; message?: string }) => {
+    const now = Date.now();
+    if (now - last < 1000) return;
+    last = now;
+    void extra
+      .sendNotification({
+        method: "notifications/progress",
+        params: { progressToken: token, progress: p.done ?? 0, total: p.total, message: `${label}: ${p.message ?? ""}` },
+      })
+      .catch(() => {});
+  };
+}
+
+function tempWav(): string {
+  ensureBridgeDir();
+  return path.join(BRIDGE_DIR, `audio-${randomUUID()}.wav`);
+}
+
+/** Next to the media if that folder is writable, else in the bridge folder. */
+function subtitleOutPath(media: string, suffix: string): string {
+  const name = `${path.basename(media, path.extname(media))}${suffix}.srt`;
+  const beside = path.join(path.dirname(media), name);
+  try {
+    fs.accessSync(path.dirname(media), fs.constants.W_OK);
+    return beside;
+  } catch {
+    ensureBridgeDir();
+    fs.mkdirSync(path.join(BRIDGE_DIR, "subtitles"), { recursive: true });
+    return path.join(BRIDGE_DIR, "subtitles", name);
+  }
+}
+
+const captionStyle = z
+  .object({
+    font: z.string().optional().describe("PostScript name (list-fonts)"),
+    fontSize: z.number().positive().optional(),
+    fillColor: rgb01.optional(),
+    strokeColor: rgb01.optional(),
+    strokeWidth: z.number().min(0).optional(),
+    tracking: z.number().optional(),
+    position: z.array(z.number()).length(2).optional().describe("Bottom-centre of the text, comp px"),
+    bottomMargin: z.number().min(0).max(0.5).optional().describe("Fraction of comp height (0.08)"),
+  })
+  .optional();
+
+server.registerTool(
+  "get-subtitles",
+  {
+    description:
+      "Subtitles (SRT) for a video or audio file or footage layer: uses a sidecar .srt/.vtt, else embedded subtitle tracks, else transcribes " +
+      "speech locally (faster-whisper, word timings, GPU if available). Writes the .srt and can add captions (text layer) or markers in AE at the right comp times.",
+    inputSchema: {
+      ...mediaSource,
+      source: z.enum(["auto", "sidecar", "embedded", "transcribe"]).optional().describe("Default auto"),
+      stream: z.number().int().optional().describe("Embedded stream index (from a previous result)"),
+      language: z.string().optional().describe("e.g. en; default: detect"),
+      translate: z.boolean().optional().describe("Transcribe into English"),
+      model: z.string().optional().describe("tiny|small|medium|large-v3|turbo|distil-large-v3 (default large-v3 on GPU, small on CPU)"),
+      prompt: z.string().optional().describe("Names/terms to spell right"),
+      start: z.number().min(0).optional().describe("Source seconds"),
+      end: z.number().positive().optional(),
+      maxCharsPerLine: z.number().int().min(10).max(80).optional(),
+      maxLines: z.number().int().min(1).max(3).optional(),
+      wordsPerCue: z.number().int().min(1).max(10).optional().describe("Fixed words per cue (1 = word by word)"),
+      outputPath: z.string().optional(),
+      apply: z
+        .object({
+          mode: z.enum(["captions", "markers", "none"]),
+          name: z.string().optional(),
+          style: captionStyle,
+          label: z.number().int().min(0).max(16).optional(),
+        })
+        .optional()
+        .describe("Default none"),
+      listCues: z.number().int().min(0).max(500).optional().describe("Cues returned (default 25)"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    const wavs: string[] = [];
+    try {
+      const media = await resolveMedia(args);
+      const mode = args.source ?? "auto";
+      let cues: Cue[] | undefined;
+      let used: Record<string, unknown> = {};
+      let srtPath: string | undefined;
+      const notes: string[] = [];
+
+      if (mode === "auto" || mode === "sidecar") {
+        const sidecars = findSidecars(media.filePath);
+        const pick = sidecars.find((f) => args.language && f.toLowerCase().includes(`.${args.language.toLowerCase()}.`)) ?? sidecars[0];
+        if (pick) {
+          cues = parseSubtitles(fs.readFileSync(pick, "utf8"));
+          used = { source: "sidecar", file: pick, others: sidecars.length > 1 ? sidecars.filter((f) => f !== pick) : undefined };
+          if (pick.toLowerCase().endsWith(".srt")) srtPath = pick;
+        } else if (mode === "sidecar") {
+          throw new MediaError("No .srt or .vtt next to the file.");
+        }
+      }
+
+      let probed: Awaited<ReturnType<typeof probe>> | undefined;
+      if (!cues && (mode === "auto" || mode === "embedded")) {
+        probed = await probe(media.filePath);
+        const text = probed.subtitles.filter((s) => s.isText);
+        const pick =
+          (args.stream !== undefined ? probed.subtitles.find((s) => s.index === args.stream) : undefined) ??
+          text.find((s) => args.language && s.language?.toLowerCase().startsWith(args.language.toLowerCase())) ??
+          text.find((s) => s.default) ??
+          text[0];
+        if (pick && !pick.isText) throw new MediaError(`Stream ${pick.index} is image-based (${pick.codec}); use source:"transcribe".`);
+        if (pick) {
+          srtPath = args.outputPath ? resolveUserPath(args.outputPath) : subtitleOutPath(media.filePath, probed.subtitles.length > 1 ? `.stream${pick.index}` : "");
+          cues = await extractSubtitleStream(media.filePath, pick.index, srtPath);
+          used = { source: "embedded", stream: pick.index, language: pick.language, streams: probed.subtitles.length > 1 ? probed.subtitles : undefined };
+        } else if (mode === "embedded") {
+          throw new MediaError(probed.subtitles.length ? "Only image-based subtitle tracks; use source:\"transcribe\"." : "No subtitle tracks in the file.");
+        } else if (probed.subtitles.length) {
+          notes.push("Embedded subtitles are image-based; transcribed instead.");
+        }
+      }
+
+      if (!cues) {
+        if (probed && !probed.hasAudio) throw new MediaError("The file has no audio to transcribe.");
+        const wav = tempWav();
+        wavs.push(wav);
+        const start = args.start ?? 0;
+        await extractAudio(media.filePath, wav, 16000, start || undefined, args.end ? args.end - start : undefined);
+        const result = await runHelper<{ language: string; languageProbability: number; duration: number; device: string; model: string; gpuError?: string; segments: Segment[] }>(
+          "transcribe",
+          { input: wav, language: args.language, task: args.translate ? "translate" : "transcribe", model: args.model, prompt: args.prompt },
+          helperProgress(extra as ToolExtra, "transcribing"),
+        );
+        const segments = result.segments.map((s) => ({
+          ...s,
+          start: s.start + start,
+          end: s.end + start,
+          words: s.words.map(([a, b, w, p]) => [a + start, b + start, w, p] as Word),
+        }));
+        cues = buildCues(segments, { maxCharsPerLine: args.maxCharsPerLine, maxLines: args.maxLines, wordsPerCue: args.wordsPerCue });
+        used = { source: "transcribed", language: result.language, languageProbability: result.languageProbability, model: result.model, device: result.device, gpuError: result.gpuError };
+        srtPath = args.outputPath ? resolveUserPath(args.outputPath) : subtitleOutPath(media.filePath, ".transcript");
+      } else if (args.wordsPerCue || args.maxCharsPerLine || args.maxLines) {
+        notes.push("Line options only apply to transcriptions.");
+      }
+
+      if (!srtPath || args.outputPath) {
+        srtPath = args.outputPath ? resolveUserPath(args.outputPath) : subtitleOutPath(media.filePath, "");
+      }
+      if (used.source !== "sidecar" || srtPath !== used.file) {
+        fs.mkdirSync(path.dirname(srtPath), { recursive: true });
+        fs.writeFileSync(srtPath, formatSrt(cues));
+      }
+
+      let applied: unknown;
+      const applyMode = args.apply?.mode ?? "none";
+      if (applyMode !== "none" && cues.length) {
+        const where = placement(args, media);
+        const res =
+          applyMode === "captions"
+            ? await sendCommand("addCaptions", { ...where, cues, style: args.apply?.style, name: args.apply?.name }, { timeoutMs: 180_000 })
+            : await sendCommand(
+                "addTimedMarkers",
+                { ...where, on: media.layer ? "layer" : "comp", label: args.apply?.label, markers: cues.map((c) => ({ time: c.start, duration: c.end - c.start, comment: c.text.replace(/\n/g, " ") })) },
+                { timeoutMs: 180_000 },
+              );
+        if (res.isError) return textResult({ status: "error", srtPath, cueCount: cues.length, applyError: res.data }, true);
+        applied = res.data;
+      }
+
+      const list = args.listCues ?? 25;
+      return textResult({
+        status: "success",
+        ...used,
+        srtPath,
+        cueCount: cues.length,
+        cues: cues.slice(0, list).map((c) => [c.start, c.end, c.text]),
+        more: cues.length > list ? cues.length - list : undefined,
+        applied,
+        notes: notes.length ? notes : undefined,
+      });
+    } catch (error) {
+      return errorResult(error);
+    } finally {
+      for (const f of wavs) fs.rm(f, { force: true }, () => {});
+    }
+  },
+);
+
+server.registerTool(
+  "detect-beats",
+  {
+    description:
+      "Music analysis of an audio/video file or layer (librosa): tempo, beats, downbeats, onsets with strength, loudness per second. " +
+      "apply adds markers for beats/downbeats/onsets at the right comp times (re-running replaces them).",
+    inputSchema: {
+      ...mediaSource,
+      start: z.number().min(0).optional().describe("Source seconds"),
+      end: z.number().positive().optional(),
+      bpmHint: z.number().min(30).max(300).optional(),
+      beatsPerBar: z.number().int().min(2).max(12).optional(),
+      tightness: z.number().min(1).max(1000).optional().describe("How strictly beats follow the tempo (100)"),
+      apply: z
+        .object({
+          mode: z.enum(["markers", "none"]),
+          which: z.enum(["beats", "downbeats", "onsets"]).optional().describe("Default beats"),
+          on: z.enum(["layer", "comp"]).optional(),
+          minStrength: z.number().min(0).max(1).optional().describe("onsets: only stronger than this"),
+          everyN: z.number().int().min(1).optional(),
+          label: z.number().int().min(0).max(16).optional(),
+        })
+        .optional(),
+      list: z.number().int().min(0).max(2000).optional().describe("Times returned per list (default 32)"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    const wav = tempWav();
+    try {
+      const media = await resolveMedia(args);
+      const start = args.start ?? 0;
+      await extractAudio(media.filePath, wav, 22050, start || undefined, args.end ? args.end - start : undefined);
+      const r = await runHelper<{ tempo: number; duration: number; beats: number[]; beatStrength: number[]; downbeats: number[]; onsets: Array<[number, number]>; loudnessPerSecond: number[] }>(
+        "beats",
+        { input: wav, offset: start, bpmHint: args.bpmHint, beatsPerBar: args.beatsPerBar, tightness: args.tightness },
+        helperProgress(extra as ToolExtra, "analysing"),
+      );
+
+      let applied: unknown;
+      if (args.apply && args.apply.mode === "markers") {
+        const which = args.apply.which ?? "beats";
+        let times = which === "onsets" ? r.onsets.filter(([, s]) => s >= (args.apply?.minStrength ?? 0.3)).map(([t]) => t) : which === "downbeats" ? r.downbeats : r.beats;
+        if (args.apply.everyN) times = times.filter((_, i) => i % args.apply!.everyN! === 0);
+        const on = args.apply.on ?? (media.layer ? "layer" : "comp");
+        const res = await sendCommand(
+          "addTimedMarkers",
+          { ...placement(args, media), on, label: args.apply.label, replaceTag: which, markers: times.map((time) => ({ time })) },
+          { timeoutMs: 180_000 },
+        );
+        if (res.isError) return textResult({ status: "error", tempo: r.tempo, applyError: res.data }, true);
+        applied = res.data;
+      }
+
+      const n = args.list ?? 32;
+      const strong = [...r.onsets].sort((a, b) => b[1] - a[1]).slice(0, n).sort((a, b) => a[0] - b[0]);
+      return textResult({
+        status: "success",
+        file: media.filePath,
+        tempo: r.tempo,
+        duration: r.duration,
+        beatCount: r.beats.length,
+        beats: r.beats.slice(0, n),
+        downbeats: r.downbeats.slice(0, n),
+        strongestOnsets: strong,
+        loudnessPerSecond: r.loudnessPerSecond.slice(0, 600),
+        timesAre: media.layer ? "source seconds (markers are placed at comp time)" : "file seconds",
+        applied,
+      });
+    } catch (error) {
+      return errorResult(error);
+    } finally {
+      fs.rm(wav, { force: true }, () => {});
     }
   },
 );

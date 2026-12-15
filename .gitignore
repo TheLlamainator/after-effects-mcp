@@ -67,3 +67,6 @@ yarn-error.log*
 CLAUDE.md
 settings.local.json
 
+
+# Media tools Python environment (npm run setup-media)
+.venv-media/

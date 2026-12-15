@@ -101,3 +101,33 @@ test("every expression preset produces source", () => {
   assert.equal(expressionPreset("loop", { direction: "in", type: "pingpong" }), 'loopIn("pingpong")');
   assert.throws(() => expressionPreset("lookAt", {}), /needs layer/);
 });
+
+const media = await import(new URL("../build/media.js", import.meta.url));
+
+test("SRT and VTT parse, and SRT round-trips", () => {
+  const srt = "1\n00:00:01,500 --> 00:00:03,000\nHello <i>there</i>\n\n2\n00:01:02,000 --> 00:01:04,250\nSecond\nline\n";
+  const cues = media.parseSubtitles(srt);
+  assert.deepEqual(cues, [
+    { start: 1.5, end: 3, text: "Hello there" },
+    { start: 62, end: 64.25, text: "Second\nline" },
+  ]);
+  assert.deepEqual(media.parseSubtitles(media.formatSrt(cues)), cues);
+  const vtt = media.parseSubtitles("WEBVTT\n\n00:01.000 --> 00:02.500 align:start\nHi\n");
+  assert.deepEqual(vtt, [{ start: 1, end: 2.5, text: "Hi" }]);
+});
+
+test("cues are built from word timings within the line budget", () => {
+  const words = "This is a fairly long sentence that should be split into readable captions. Then a second one."
+    .split(" ")
+    .map((w, i) => [i * 0.3, i * 0.3 + 0.25, " " + w, 0.9]);
+  const cues = media.buildCues([{ start: 0, end: 6, text: "", words }], { maxCharsPerLine: 20, maxLines: 2 });
+  assert.ok(cues.length >= 3);
+  for (const c of cues) {
+    const lines = c.text.split("\n");
+    assert.ok(lines.length <= 2 && lines.every((l) => l.length <= 20), JSON.stringify(c));
+    assert.ok(c.end > c.start);
+  }
+  assert.ok(cues.some((c) => c.text.endsWith("captions.")), "breaks at the sentence end");
+  const single = media.buildCues([{ start: 0, end: 1, text: "", words: words.slice(0, 4) }], { wordsPerCue: 1 });
+  assert.equal(single.length, 4);
+});

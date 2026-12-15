@@ -2134,7 +2134,8 @@ var READ_ONLY_COMMANDS = {
     getAttributes: true,
     listFonts: true,
     getRenderQueue: true,
-    renderFrames: true
+    renderFrames: true,
+    getMediaSource: true
 };
 
 function getBridgeFolder() {
@@ -5955,6 +5956,183 @@ function testExpression(args) {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Media: source files of layers and items, timed markers and captions
+// ---------------------------------------------------------------------------
+
+// The file behind a footage layer or project item, plus the timing needed to map source time to comp time.
+function getMediaSource(args) {
+    var item = null;
+    var layer = null;
+    var comp = null;
+    if (hasValue(args.itemId) || hasValue(args.itemName) || hasValue(args.itemIndex)) {
+        item = resolveProjectItem(args);
+    } else {
+        comp = resolveComp(args);
+        layer = resolveLayer(comp, args, true);
+        item = layer.source;
+        if (!item) {
+            throw new Error("Layer '" + layer.name + "' has no source footage.");
+        }
+    }
+    if (item instanceof CompItem) {
+        throw new Error("'" + item.name + "' is a composition; give the footage layer or item inside it.");
+    }
+    if (!(item instanceof FootageItem) || !item.file) {
+        throw new Error("'" + item.name + "' is not file footage.");
+    }
+    var info = {
+        status: "success",
+        filePath: item.file.fsName,
+        item: { id: item.id, name: item.name, duration: item.duration, hasAudio: item.hasAudio, hasVideo: item.hasVideo }
+    };
+    if (layer) {
+        info.comp = { id: comp.id, name: comp.name, width: comp.width, height: comp.height, frameRate: comp.frameRate, duration: comp.duration };
+        info.layer = { id: layer.id, index: layer.index, name: layer.name, startTime: layer.startTime, stretch: layer.stretch, inPoint: layer.inPoint, outPoint: layer.outPoint };
+    }
+    return info;
+}
+
+// Maps a time in the layer's source to comp time (layer start time and time stretch).
+function sourceToCompTime(layer, t) {
+    if (!layer) {
+        return t;
+    }
+    return layer.startTime + t * layer.stretch / 100;
+}
+
+// Markers at source times (when a layer is given and timeBase is "source") or comp times.
+function addTimedMarkers(args) {
+    var comp = resolveComp(args);
+    var layer = resolveLayer(comp, args, false);
+    var onLayer = args.on !== "comp" && layer;
+    if (args.on === "layer" && !layer) {
+        throw new Error("Layer markers need layerId, layerName or layerIndex.");
+    }
+    var mapTimes = args.timeBase !== "comp";
+    var markerProp = onLayer ? layer.property("ADBE Marker") : comp.markerProperty;
+    var list = args.markers || [];
+    var removed = 0;
+    if (args.replaceTag) {
+        for (var k = markerProp.numKeys; k >= 1; k--) {
+            var existing = markerProp.keyValue(k);
+            if (existing.comment.indexOf(args.replaceTag) === 0) {
+                markerProp.removeKey(k);
+                removed++;
+            }
+        }
+    }
+    var added = 0;
+    var skipped = 0;
+    for (var i = 0; i < list.length; i++) {
+        var spec = list[i];
+        var t = mapTimes ? sourceToCompTime(layer, Number(spec.time)) : Number(spec.time);
+        if (t < 0 || t > comp.duration) {
+            skipped++;
+            continue;
+        }
+        var comment = spec.comment || "";
+        if (args.replaceTag) {
+            comment = args.replaceTag + (comment ? " " + comment : "");
+        }
+        var mv = new MarkerValue(comment);
+        if (hasValue(spec.duration)) {
+            mv.duration = Number(spec.duration) * (mapTimes && layer ? layer.stretch / 100 : 1);
+        }
+        if (hasValue(spec.label)) {
+            mv.label = Number(spec.label);
+        } else if (hasValue(args.label)) {
+            mv.label = Number(args.label);
+        }
+        markerProp.setValueAtTime(t, mv);
+        added++;
+    }
+    return {
+        status: "success",
+        on: onLayer ? "layer" : "comp",
+        layer: layer ? layerSummary(layer) : null,
+        added: added,
+        skippedOutsideComp: skipped,
+        removed: removed
+    };
+}
+
+// One text layer whose Source Text changes with each cue (hold keyframes), anchored at the bottom centre.
+function addCaptions(args) {
+    var comp = resolveComp(args);
+    var sourceLayer = resolveLayer(comp, args, false);
+    var cues = args.cues || [];
+    if (cues.length === 0) {
+        throw new Error("No cues to add.");
+    }
+    var style = args.style || {};
+    var warnings = [];
+    var mapTimes = args.timeBase !== "comp";
+    var times = [];
+    var i;
+    for (i = 0; i < cues.length; i++) {
+        var start = mapTimes ? sourceToCompTime(sourceLayer, Number(cues[i].start)) : Number(cues[i].start);
+        var end = mapTimes ? sourceToCompTime(sourceLayer, Number(cues[i].end)) : Number(cues[i].end);
+        times.push({ start: start, end: end, text: String(cues[i].text) });
+    }
+
+    var layer = comp.layers.addText(times[0].text);
+    layer.name = args.name || "Captions";
+    if (sourceLayer) {
+        layer.moveBefore(sourceLayer);
+    }
+    var textProp = layer.property("ADBE Text Properties").property("ADBE Text Document");
+    var doc = textProp.value;
+    var fields = {
+        fontSize: hasValue(style.fontSize) ? style.fontSize : Math.round(comp.height / 18),
+        fillColor: style.fillColor || [1, 1, 1],
+        justification: "center"
+    };
+    if (style.font) { fields.font = style.font; }
+    var strokeWidth = hasValue(style.strokeWidth) ? style.strokeWidth : Math.max(2, Math.round(comp.height / 270));
+    if (strokeWidth > 0) {
+        fields.strokeColor = style.strokeColor || [0, 0, 0];
+        fields.strokeWidth = strokeWidth;
+        fields.strokeOverFill = false;
+    }
+    if (hasValue(style.tracking)) { fields.tracking = style.tracking; }
+    applyTextDocumentFields(doc, fields, warnings);
+    textProp.setValue(doc);
+
+    var keyTimes = [];
+    var keyValues = [];
+    var blank = "";
+    for (i = 0; i < times.length; i++) {
+        var d = textProp.value;
+        d.text = times[i].text;
+        keyTimes.push(times[i].start);
+        keyValues.push(d);
+        var nextStart = i + 1 < times.length ? times[i + 1].start : null;
+        if (nextStart === null || nextStart - times[i].end > 0.001) {
+            var gap = textProp.value;
+            gap.text = blank;
+            keyTimes.push(times[i].end);
+            keyValues.push(gap);
+        }
+    }
+    textProp.setValuesAtTimes(keyTimes, keyValues);
+
+    var anchor = layer.property("ADBE Transform Group").property("ADBE Anchor Point");
+    anchor.expression = "var r = sourceRectAtTime(time, false);\n[r.left + r.width / 2, r.top + r.height]";
+    var position = style.position || [comp.width / 2, comp.height * (1 - (hasValue(style.bottomMargin) ? style.bottomMargin : 0.08))];
+    layer.property("ADBE Transform Group").property("ADBE Position").setValue(position);
+    layer.inPoint = Math.max(0, times[0].start);
+    layer.outPoint = Math.min(comp.duration, times[times.length - 1].end);
+    return {
+        status: "success",
+        layer: layerSummary(layer),
+        cues: times.length,
+        from: times[0].start,
+        to: times[times.length - 1].end,
+        warnings: warnings.length ? warnings : undefined
+    };
+}
+
 var COMMANDS = {
     ping: ping,
     getProjectInfo: getProjectInfo,
@@ -6025,7 +6203,10 @@ var COMMANDS = {
     drawShapes: drawShapes,
     rotoMask: rotoMask,
     applyTrack: applyTrack,
-    testExpression: testExpression
+    testExpression: testExpression,
+    getMediaSource: getMediaSource,
+    addTimedMarkers: addTimedMarkers,
+    addCaptions: addCaptions
 };
 
 // Commands that manage their own undo steps (they must not run inside another undo group).

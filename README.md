@@ -22,12 +22,14 @@ Control Adobe After Effects from an AI assistant through MCP. A small bridge pan
 - **One undo step per change.** Every command appears in Edit > Undo as `MCP: <command>`.
 - **Reliable.** Each tool waits for its own result; no polling for results, no mixed-up replies.
 - **Reusable motion.** Copy animation between layers or save it to a library and apply it later.
+- **Subtitles and beats.** Gets subtitles from sidecar files or embedded tracks, or transcribes speech locally with word timings (faster-whisper, on the GPU if there is one), and adds them as captions or markers. Finds tempo, beats and downbeats in music (librosa) for cutting on the beat.
 - **Audio-aware.** Analyze WAV files and turn peaks into markers.
 
 ## Requirements
 
 - Adobe After Effects (tested paths cover 2025 and 2026 on Windows; macOS is supported by the installer)
 - Node.js 18 or later
+- Optional, for subtitles and beats: ffmpeg on PATH, and Python 3.9 to 3.13 (`npm run setup-media`)
 
 In After Effects, turn on **Edit > Preferences > Scripting & Expressions > Allow Scripts to Write Files and Access Network** (on macOS: After Effects > Settings), then restart After Effects.
 
@@ -57,7 +59,9 @@ It copies the bridge into your per-user After Effects script folders for every i
 
    If the assistant reports that After Effects did not pick up a command and the panel is not open, your After Effects version may ignore the per-user Startup folder. Run `npm run install-bridge -- --system` (asks for admin rights once) to put the startup script in the application's own Startup folder, or keep the panel docked in your workspace.
 
-5. Ask your assistant to run `check-bridge`. It should report the bridge and After Effects versions.
+5. Optional, for speech-to-text and beat detection: `npm run setup-media`. It creates a private Python environment (`.venv-media`) with faster-whisper and librosa, plus CUDA libraries if you have an NVIDIA GPU. It needs Python 3.9 to 3.13 and ffmpeg on PATH. Whisper models download on first use.
+
+6. Ask your assistant to run `check-bridge`. It should report the bridge and After Effects versions.
 
 ## Add to your MCP client
 
@@ -227,6 +231,13 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 | `copy-animation` | Copy keyframes, easing, expressions and effects from one layer to others |
 | `save-animation`, `list-animations`, `apply-animation` | Keep named animations as JSON files and reuse them |
 
+### Subtitles and beats
+
+| Tool | What it does |
+|---|---|
+| `get-subtitles` | Subtitles for a file or footage layer: a sidecar `.srt`/`.vtt`, else an embedded text track, else local speech-to-text (any language, optional translation to English, word-by-word cues possible). Writes an `.srt` next to the media and can add a styled caption layer or markers at the right comp times |
+| `detect-beats` | Tempo, beats, downbeats, onsets with strength and loudness per second; can add beat, downbeat or onset markers to the layer or comp |
+
 ### Markers and audio
 
 | Tool | What it does |
@@ -260,6 +271,10 @@ Arguments can refer to After Effects objects: `{"$item": id or name}`, `{"$comp"
 
 **Try options:** `try-change` with two or three variations, compare the frames, then run the winner with `keep: true`.
 
+**Captions:** `import-footage` with `addToComp` → `get-subtitles` with the new layer and `apply: { mode: "captions" }` → `preview` to check the look.
+
+**Cut to music:** `detect-beats` on the music layer with `apply: { mode: "markers", which: "downbeats" }` → use the times to trim, split or keyframe layers.
+
 **Reuse motion:** `save-animation` from a finished layer, then `apply-animation` to other layers with `timeOffset` to stagger them.
 
 ## Configuration
@@ -274,6 +289,8 @@ Environment variables for the MCP server:
 | `AE_MCP_BRIDGE_DIR` | `Documents/ae-mcp-bridge` | Folder shared with the panel (the real Documents folder is detected, including OneDrive) |
 | `AE_MCP_ANIMATION_DIR` | `<bridge folder>/animations` | Animation library folder |
 | `AE_MCP_ALLOW_RAW_SCRIPTS` | off | Set to `1` to offer `execute-script` |
+| `AE_MCP_PYTHON` | `.venv-media` | Python with faster-whisper and librosa, if not using `npm run setup-media` |
+| `AE_MCP_FFMPEG` | `ffmpeg` on PATH | ffmpeg executable (ffprobe is looked for next to it) |
 
 `execute-script` also needs **Allow raw ExtendScript** ticked in the bridge panel (Window > mcp-bridge-auto.jsx), so arbitrary code never runs without both switches. Everything else runs without the panel.
 
@@ -286,6 +303,9 @@ Environment variables for the MCP server:
 - `src/image.ts` - PNG decode/encode, resizing, grids, markers and contact sheets (no native dependencies)
 - `src/tracker.ts` - point tracker (normalized cross-correlation with sub-pixel refinement)
 - `src/expressions.ts` - expression presets
+- `src/media.ts` - subtitles (SRT/VTT, ffprobe/ffmpeg) and the Python helper runner
+- `src/scripts/media_tools.py` - speech-to-text (faster-whisper) and beat detection (librosa)
+- `setup-media.js` - sets up the Python environment for those
 - `src/scripts/mcp-bridge-auto.jsx` - the After Effects bridge (ExtendScript): startup script and optional panel
 - `install-bridge.js` - installer (`--system` also installs into the application's Startup folder)
 - `test/` - tests (`node:test`)

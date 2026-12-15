@@ -21,6 +21,13 @@ After Effects MCP - How To Use
 - If commands are not picked up: npm run install-bridge -- --system
   (asks for admin rights once), or open the panel once and dock it.
 
+4b) Optional: subtitles and beat detection
+- Needs ffmpeg on PATH and Python 3.9-3.13.
+- Run: npm run setup-media   (private .venv-media with faster-whisper + librosa;
+  CUDA libraries are added when an NVIDIA GPU is found)
+- Tools: get-subtitles (sidecar/embedded/speech-to-text -> .srt, captions or markers),
+  detect-beats (tempo, beats, downbeats -> markers)
+
 5) Check it works
 - Ask the assistant to run check-bridge, then describe-comp and preview.
 - Tools wait for their result. get-results is only needed after a timeout.
