@@ -24,7 +24,7 @@ import { type Rgba, contactSheet, decodePng, drawGrid, drawMarkers, drawRect, en
 import { type GrayFrame, trackPoints } from "./tracker.js";
 import { type BeatInfo, analyseVideo, grabFrames, sheetJpeg, summarise, videoInfo } from "./video.js";
 import { INDEX_VERSION, indexDir, loadIndex, loadVectors, rankShots, saveIndex, shotType, vectorFile } from "./footage.js";
-import { type Cue, MediaError, SETUP_HINT, findPython, workerCall, type Segment, type Word, buildCues, extractAudio, extractSubtitleStream, findSidecars, formatSrt, parseSubtitles, probe, runHelper } from "./media.js";
+import { type Cue, MediaError, SETUP_HINT, findPython, workerCall, type Segment, type Word, buildCues, extractAudio, extractSubtitleStream, findSidecars, formatSrt, parseSubtitles, probe, run, ffmpegPath, runHelper } from "./media.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = "2.1.0";
@@ -1621,39 +1621,16 @@ server.registerTool(
   },
 );
 
-const SCREENSHOT_PS = `
-Add-Type -AssemblyName System.Drawing
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class W {
-  [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
-  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+// Windows: ffmpeg's gdigrab, not a PowerShell capture script (antivirus blocks those as spyware).
+async function afterEffectsWindowTitle(): Promise<string> {
+  const csv = await run("tasklist", ["/v", "/fi", "imagename eq AfterFX.exe", "/fo", "csv", "/nh"], 15_000);
+  for (const line of csv.split(/\r?\n/)) {
+    const cells = line.match(/"([^"]*)"/g)?.map((c) => c.slice(1, -1));
+    const title = cells?.[cells.length - 1];
+    if (cells && cells.length >= 9 && title && title !== "N/A" && /After Effects/i.test(title)) return title;
+  }
+  throw new BridgeError("After Effects is not running, or its window is minimized.");
 }
-"@
-$p = Get-Process -Name AfterFX -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-if ($MODE -eq 'screen' -or -not $p) {
-  if ($MODE -ne 'screen' -and -not $p) { Write-Error 'After Effects is not running.'; exit 2 }
-  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-  $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-  $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $g.Dispose()
-} else {
-  if ([W]::IsIconic($p.MainWindowHandle)) { Write-Error 'After Effects is minimized.'; exit 3 }
-  $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
-  $bmp = New-Object System.Drawing.Bitmap ($r.Rt - $r.L), ($r.B - $r.T)
-  $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
-  $ok = [W]::PrintWindow($p.MainWindowHandle, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
-  if (-not $ok) { $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size); $g.Dispose() }
-}
-$w = [Math]::Min($MAXW, $bmp.Width); $h = [int]($bmp.Height * $w / $bmp.Width)
-$out = New-Object System.Drawing.Bitmap $w, $h
-$g = [System.Drawing.Graphics]::FromImage($out); $g.InterpolationMode = 'HighQualityBicubic'; $g.DrawImage($bmp, 0, 0, $w, $h); $g.Dispose()
-$enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
-$ps = New-Object System.Drawing.Imaging.EncoderParameters 1
-$ps.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, [long]72)
-$out.Save($OUT, $enc, $ps)
-`;
 
 function runFile(command: string, args: string[], timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -1667,7 +1644,7 @@ server.registerTool(
   "screenshot",
   {
     description:
-      "Screenshot of the After Effects window (panels, timeline, viewer) or the whole screen, as JPEG. Read-only; never clicks.",
+      "Screenshot of the After Effects window (panels, timeline) or the whole screen, as JPEG. Read-only; never clicks. The viewer can come out black (GPU); use preview for comp pixels.",
     inputSchema: {
       area: z.enum(["window", "screen"]).optional().describe("Default window"),
       maxWidth: z.number().int().min(320).max(2560).optional().describe("Default 1280"),
@@ -1679,12 +1656,9 @@ server.registerTool(
     const width = maxWidth ?? 1280;
     try {
       if (process.platform === "win32") {
-        const script =
-          `$MODE='${area ?? "window"}'; $MAXW=${width}; $OUT='${out.replace(/'/g, "''")}';\n` +
-          "Add-Type -AssemblyName System.Windows.Forms\n" +
-          SCREENSHOT_PS;
-        const encoded = Buffer.from(script, "utf16le").toString("base64");
-        await runFile("powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], 30_000);
+        const input = area === "screen" ? "desktop" : `title=${await afterEffectsWindowTitle()}`;
+        await run(ffmpegPath(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-i", input, "-frames:v", "1",
+          "-vf", `scale='min(${width},iw)':-2`, "-q:v", "5", out], 30_000);
       } else if (process.platform === "darwin") {
         await runFile("screencapture", ["-x", "-t", "jpg", out], 30_000);
         await runFile("sips", ["-Z", String(width), out], 30_000);

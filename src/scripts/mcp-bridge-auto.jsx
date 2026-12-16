@@ -6814,5 +6814,8 @@ startBridgeTask();
 if (typeof AE_MCP_HEADLESS === "undefined" || !AE_MCP_HEADLESS) {
     buildPanel(this);
 }
+// The startup copy's flag is a global: clear it so a panel opened later (Window menu, or one
+// After Effects restores with the workspace) still draws its UI instead of an empty box.
+AE_MCP_HEADLESS = false;
 logToPanel("MCP Bridge v" + BRIDGE_VERSION + " running (After Effects " + app.version + ")");
 logToPanel("Command file: " + getCommandFilePath());

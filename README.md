@@ -323,6 +323,7 @@ Environment variables for the MCP server:
 | `AE_MCP_PYTHON` | `.venv-media` | Python with faster-whisper and librosa, if not using `npm run setup-media` |
 | `AE_MCP_SEARCH_MODEL` | `siglip-b16` | Image-search model for index/search: `siglip-b16`, `clip-b32` (faster) or `clip-l14` (more accurate). Changing it needs a re-index |
 | `AE_MCP_FFMPEG` | `ffmpeg` on PATH | ffmpeg executable (ffprobe is looked for next to it) |
+| `AE_MCP_AFTERFX` | found from the running After Effects | AfterFX.exe used to restart the bridge if a dialog stopped it |
 
 `execute-script` also needs **Allow raw ExtendScript** ticked in the bridge panel (Window > mcp-bridge-auto.jsx), so arbitrary code never runs without both switches. Everything else runs without the panel.
 

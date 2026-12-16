@@ -1,8 +1,9 @@
-import { execFileSync } from "child_process";
+import { type ChildProcess, execFile, execFileSync, spawn } from "child_process";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { fileURLToPath } from "url";
 
 function envNumber(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -20,6 +21,8 @@ export const PICKUP_TIMEOUT_MS = envNumber("AE_MCP_PICKUP_TIMEOUT_MS", 15_000);
 /** Timeout for renders started through add-to-render-queue. */
 export const RENDER_TIMEOUT_MS = envNumber("AE_MCP_RENDER_TIMEOUT_MS", 60 * 60_000);
 
+/** Unclaimed this long, the bridge loop is presumed dead and is restarted from outside (see kickBridge). */
+const KICK_AFTER_MS = [2_000, 8_000];
 const POLL_MS = 100;
 const PROGRESS_EVERY_MS = 2_000;
 
@@ -94,6 +97,84 @@ function readJson(filePath: string): Record<string, unknown> | null {
 
 export class BridgeError extends Error {}
 
+// ---------------------------------------------------------------------------
+// Restarting the bridge from outside. After Effects stops a scheduled script for good when it
+// fires while a modal dialog is open ("Cannot run a script while a modal dialog is waiting for
+// response"). So when a command sits unclaimed, send the running After Effects a one-line script
+// that restarts the polling loop (or loads the bridge if it was never started).
+// ---------------------------------------------------------------------------
+
+const BRIDGE_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "scripts", "mcp-bridge-auto.jsx");
+
+function execText(cmd: string, args: string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout: timeoutMs, windowsHide: true, encoding: "utf8" }, (_error, stdout) => resolve(stdout ?? ""));
+  });
+}
+
+/** The running After Effects executable (Windows) or app bundle (macOS), or null when it is not running. */
+async function runningAfterEffects(): Promise<string | null> {
+  if (process.platform === "win32") {
+    const csv = await execText("tasklist", ["/v", "/fi", "imagename eq AfterFX.exe", "/fo", "csv", "/nh"], 10_000);
+    if (!/AfterFX\.exe/i.test(csv)) return null;
+    if (process.env.AE_MCP_AFTERFX && fs.existsSync(process.env.AE_MCP_AFTERFX)) return process.env.AE_MCP_AFTERFX;
+    const adobe = path.join(process.env.ProgramFiles || "C:\\Program Files", "Adobe");
+    const year = csv.match(/After Effects (\d{4}|Beta|CC \d{4})/i)?.[1];
+    let dirs: string[] = [];
+    try {
+      dirs = fs.readdirSync(adobe).filter((d) => /^Adobe After Effects/i.test(d)).sort().reverse();
+    } catch {
+      return null;
+    }
+    if (year) dirs.sort((a, b) => Number(b.includes(year)) - Number(a.includes(year)));
+    for (const dir of dirs) {
+      const exe = path.join(adobe, dir, "Support Files", "AfterFX.exe");
+      if (fs.existsSync(exe)) return exe;
+    }
+    return null;
+  }
+  if (process.platform === "darwin") {
+    const ps = await execText("ps", ["-axo", "comm"], 10_000);
+    const app = ps.split("\n").map((l) => l.match(/^(.*?Adobe After Effects[^/]*\.app)\//)?.[1]).find(Boolean);
+    return app ?? null;
+  }
+  return null;
+}
+
+let kicker: ChildProcess | null = null;
+
+/** Restart the bridge loop in the running After Effects. Returns false when After Effects is not running. */
+export async function kickBridge(): Promise<boolean> {
+  const target = await runningAfterEffects();
+  if (!target) return false;
+  const file = BRIDGE_SCRIPT.replace(/\\/g, "/").replace(/'/g, "\\'");
+  const script =
+    "if (typeof startBridgeTask === 'function') { startBridgeTask(); } " +
+    `else { AE_MCP_HEADLESS = true; $.evalFile(new File('${file}')); }`;
+  try {
+    kicker?.kill();
+  } catch {
+    /* ignore */
+  }
+  if (process.platform === "win32") {
+    // AfterFX.exe -s hands the script to the running instance; the helper process lingers, so stop it later.
+    const child = spawn(target, ["-s", script], { windowsHide: true, stdio: "ignore" });
+    child.on("error", () => undefined);
+    kicker = child;
+    setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+    }, 30_000).unref();
+  } else {
+    const escaped = script.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    execFile("osascript", ["-e", `tell application "${target}" to DoScript "${escaped}"`], { timeout: 30_000 }, () => undefined);
+  }
+  return true;
+}
+
 export interface BridgeResult {
   /** The result object written by the bridge, without the bridge's bookkeeping fields. */
   data: Record<string, unknown>;
@@ -145,6 +226,8 @@ async function runCommand(command: string, args: Record<string, unknown>, option
   const start = Date.now();
   let lastProgress = start;
   let pickedUp = false;
+  let kicks = 0;
+  let aeRunning: boolean | null = null;
 
   while (true) {
     await sleep(POLL_MS);
@@ -165,14 +248,19 @@ async function runCommand(command: string, args: Record<string, unknown>, option
       if (current && current.id === id && current.status !== "pending") {
         pickedUp = true;
       } else if (elapsed > PICKUP_TIMEOUT_MS) {
-        // Withdraw the command so the panel does not run it later by surprise.
+        // Withdraw the command so the bridge does not run it later by surprise.
         await writeFileAtomic(COMMAND_FILE, JSON.stringify({ ...commandData, status: "cancelled" }, null, 2)).catch(() => undefined);
         throw new BridgeError(
-          `After Effects did not pick up '${command}' within ${Math.round(PICKUP_TIMEOUT_MS / 1000)} s. ` +
-          `It may still be busy with an earlier command or a modal dialog. Otherwise, make sure After Effects is running, ` +
-          `the "MCP Bridge Auto" panel is open with "Auto-run commands" ticked, ` +
-          `and "Allow Scripts to Write Files and Access Network" is enabled. Bridge folder: ${BRIDGE_DIR}`,
+          aeRunning === false
+            ? `After Effects is not running. Open it (the bridge starts by itself) and try again.`
+            : `After Effects did not pick up '${command}' within ${Math.round(PICKUP_TIMEOUT_MS / 1000)} s. ` +
+              `Most likely a dialog is open in After Effects (Save, Preferences, Render Settings, an error message...): ` +
+              `ask the user to close it, then try again. Otherwise check Edit > Preferences > Scripting & Expressions > ` +
+              `"Allow Scripts to Write Files and Access Network", and run 'npm run install-bridge'. Bridge folder: ${BRIDGE_DIR}`,
         );
+      } else if (kicks < KICK_AFTER_MS.length && elapsed > KICK_AFTER_MS[kicks]) {
+        kicks++;
+        aeRunning = await kickBridge().catch(() => null);
       }
     }
 
@@ -187,7 +275,7 @@ async function runCommand(command: string, args: Record<string, unknown>, option
     if (options.onProgress && Date.now() - lastProgress >= PROGRESS_EVERY_MS) {
       lastProgress = Date.now();
       try {
-        await options.onProgress(elapsed, pickedUp ? "running in After Effects" : "waiting for the bridge panel");
+        await options.onProgress(elapsed, pickedUp ? "running in After Effects" : "waiting for After Effects");
       } catch {
         // Progress is best effort.
       }
@@ -205,7 +293,7 @@ export function readLastResult(): string {
   const ageSeconds = Math.round((Date.now() - stats.mtimeMs) / 1000);
   if (ageSeconds > 30) {
     return JSON.stringify({
-      warning: `This result is ${ageSeconds} s old. If you expected a newer one, check that the MCP Bridge Auto panel is open.`,
+      warning: `This result is ${ageSeconds} s old. If you expected a newer one, check that After Effects is running and has no dialog open.`,
       lastModified: stats.mtime.toISOString(),
       result: readJson(RESULT_FILE) ?? content,
     });
