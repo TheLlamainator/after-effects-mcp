@@ -70,3 +70,5 @@ settings.local.json
 
 # Media tools Python environment (npm run setup-media)
 .venv-media/
+__pycache__/
+*.pyc
