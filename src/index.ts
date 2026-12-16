@@ -20,10 +20,11 @@ import {
 import { collectPresetFiles, getDefaultPresetRoots, uniqueExistingDirs } from "./presets.js";
 import { WavError, analyzeWav } from "./wav.js";
 import { EXPRESSION_PRESETS, expressionPreset } from "./expressions.js";
-import { type Rgba, contactSheet, decodePng, drawGrid, drawMarkers, encodePng, resizeToWidth, toGray } from "./image.js";
+import { type Rgba, contactSheet, decodePng, drawGrid, drawMarkers, drawRect, encodePng, resizeToWidth, toGray } from "./image.js";
 import { type GrayFrame, trackPoints } from "./tracker.js";
 import { type BeatInfo, analyseVideo, grabFrames, sheetJpeg, summarise, videoInfo } from "./video.js";
-import { type Cue, MediaError, SETUP_HINT, findPython, type Segment, type Word, buildCues, extractAudio, extractSubtitleStream, findSidecars, formatSrt, parseSubtitles, probe, runHelper } from "./media.js";
+import { INDEX_VERSION, indexDir, loadIndex, loadVectors, rankShots, saveIndex, shotType, vectorFile } from "./footage.js";
+import { type Cue, MediaError, SETUP_HINT, findPython, workerCall, type Segment, type Word, buildCues, extractAudio, extractSubtitleStream, findSidecars, formatSrt, parseSubtitles, probe, runHelper } from "./media.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = "2.1.0";
@@ -38,6 +39,7 @@ Property paths: array from the layer down of matchNames, names or 1-based indexe
 Values: numbers; arrays for multi-dimensional; colors [r,g,b] 0-1; paths {vertices,inTangents?,outTangents?,closed?}; Source Text "text" or {text,font,fontSize,fillColor,strokeColor,strokeWidth,tracking,leading,justification}; markers {comment,duration}.
 Object targets (get/set-attributes, call-method): project, item(itemId|itemName|itemIndex), comp, layer, property(+path), footageSource, renderQueue, renderQueueItem(rqIndex), outputModule(rqIndex,omIndex), viewer, app(read).
 References in values/args: {"$item":id|name} {"$comp":..} {"$layer":id|name} {"$property":path} {"$file":path} {"$folder":path} {"$enum":"BlendingMode.SCREEN"} {"$marker":{..}} {"$ease":{speed,influence}}. Enum attributes accept names ("SCREEN").
+Scenepacks: index-footage once, then search-footage by description, dialogue or a reference frame (never watch long footage). Faces: track-faces.
 Inspiration: analyze-video (reference) + analyze-clips (user's folder) -> plan a shot list -> build-edit in one call (prompt recreate-style).
 Media: after import-footage, get-subtitles gives timed text (sidecar, embedded or local speech-to-text) and detect-beats gives tempo/beats for cutting to music.
 Workflow: describe-comp to orient; get-selection for "this"; preview (or screenshot) to see results; batch for many steps; try-change to compare options. Image coordinates x scale = comp pixels.`;
@@ -334,6 +336,11 @@ Use list-available-effects to search every effect installed (including third-par
 
 ## Effect templates (apply-effect-template)
 ${EFFECT_TEMPLATES.join(", ")}
+
+## Scenepacks and faces
+- index-footage once per folder, then search-footage by description, dialogue or similarTo a frame; never watch long footage frame by frame.
+- track-faces finds faces automatically: nulls that follow faces, face masks, blur, or a 9:16 reframe that follows the speaker.
+- Needs npm run setup-media (and -- --search for footage search).
 
 ## Recreating a reference edit
 - analyze-video studies a reference locally (cuts, transitions, pacing, camera moves and easing, look, cuts on the beat) and returns one contact sheet with frames per shot.
@@ -2748,7 +2755,8 @@ server.registerPrompt(
           text: [
             `Recreate the style of the reference video ${a.reference} using my clips in ${a.clipsFolder}${a.music ? ` and the music ${a.music}` : ""}.`,
             "1. analyze-video on the reference. Note pacing (shot lengths, by quarter), cuts on the beat, transitions, camera moves and their easing, look. Look at more sheet pages only if needed.",
-            "2. analyze-clips on the folder (page with offset if there are many). Pick shots that match each reference shot's camera move, energy and colour.",
+            "2. If the folder holds a few short clips: analyze-clips (page with offset if there are many). If it is a scenepack or long footage: index-footage once, then for each reference shot search-footage with similarTo {file: reference, time: that shot's middle} plus a query and minDuration, and exclude shots already used.",
+            "   Pick shots that match each reference shot's content, framing, camera move, energy and colour.",
             `3. ${a.music ? "detect-beats on the music" : "If there is no music, ask whether to use the reference's audio or a track from the folder; detect-beats on it"}. Put cuts on beats/downbeats the way the reference does.`,
             "4. Write the shot list (reference shot -> my clip, in/out, duration, transition) and build it with one build-edit call.",
             "5. Match the look (colour, contrast, letterbox) with effects or an adjustment layer; add text/animation like the reference with the other tools.",
@@ -2758,6 +2766,409 @@ server.registerPrompt(
       },
     ],
   }),
+);
+
+// ---------------------------------------------------------------------------
+// Face tracking
+// ---------------------------------------------------------------------------
+
+interface FaceTrack {
+  id: number;
+  start: number;
+  end: number;
+  size: number;
+  center: [number, number];
+  /** t, cx, cy, w, h, score, then 10 landmark coordinates */
+  samples: number[][];
+}
+
+/** Picks, per sample time, the largest face present, then smooths heavily for a calm reframe. */
+function reframeFocus(tracks: FaceTrack[], width: number, height: number, smoothSeconds: number): number[][] {
+  const byTime = new Map<number, number[]>();
+  for (const tr of tracks) {
+    for (const s of tr.samples) {
+      const cur = byTime.get(s[0]);
+      if (!cur || s[4] > cur[4]) byTime.set(s[0], s);
+    }
+  }
+  const times = [...byTime.keys()].sort((a, b) => a - b);
+  if (!times.length) return [];
+  const raw = times.map((t) => byTime.get(t)!);
+  const out: number[][] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i][0];
+    let sx = 0;
+    let sy = 0;
+    let n = 0;
+    for (let j = i; j >= 0 && t - raw[j][0] <= smoothSeconds / 2; j--) (sx += raw[j][1]), (sy += raw[j][2]), n++;
+    for (let j = i + 1; j < raw.length && raw[j][0] - t <= smoothSeconds / 2; j++) (sx += raw[j][1]), (sy += raw[j][2]), n++;
+    out.push([t, sx / n, sy / n]);
+  }
+  // Fewer keyframes: about 6 per second is plenty for a smoothed move.
+  const step = Math.max(1, Math.round(out.length / Math.max(1, (times[times.length - 1] - times[0]) * 6)));
+  return out.filter((_, i) => i % step === 0 || i === out.length - 1).map(([t, x, y]) => [t, Math.min(width, Math.max(0, x)), Math.min(height, Math.max(0, y))]);
+}
+
+server.registerTool(
+  "track-faces",
+  {
+    description:
+      "Find and follow faces automatically (local face model): each person gets an ID with box, eyes, nose, mouth and head tilt per frame. " +
+      "apply: null per face (parented to the footage, follows position/tilt, Face Height slider), mask per face, blur/pixelate faces, or reframe (new e.g. 9:16 comp that follows the largest face). Returns a check image.",
+    inputSchema: {
+      ...mediaSource,
+      start: z.number().min(0).optional().describe("Source seconds"),
+      end: z.number().positive().optional(),
+      stepFrames: z.number().int().min(1).max(10).optional().describe("Detect every n frames (1)"),
+      smoothing: z.number().min(0).max(1).optional().describe("0-1 (0.5)"),
+      threshold: z.number().min(0.3).max(0.95).optional().describe("Detection confidence (0.6)"),
+      faces: z.union([z.literal("all"), z.literal("largest"), z.array(z.number().int())]).optional().describe("Which tracks to apply (all)"),
+      apply: z
+        .object({
+          mode: z.enum(["null", "mask", "blur", "reframe", "none"]),
+          name: z.string().optional(),
+          padding: z.number().min(0.5).max(4).optional().describe("Mask size vs face box (1.3)"),
+          feather: z.number().min(0).optional(),
+          style: z.enum(["pixelate", "blur"]).optional(),
+          amount: z.number().positive().optional().describe("Mosaic blocks or blur amount"),
+          rotation: z.boolean().optional().describe("null: follow head tilt (true)"),
+          width: z.number().int().optional().describe("reframe size (1080x1920)"),
+          height: z.number().int().optional(),
+          zoom: z.number().min(100).max(400).optional().describe("reframe: extra zoom %"),
+          smoothSeconds: z.number().min(0).max(5).optional().describe("reframe camera smoothing (1)"),
+        })
+        .optional()
+        .describe("Default none"),
+      includeSamples: z.boolean().optional(),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const media = await resolveMedia(args);
+      const r = await workerCall<{ width: number; height: number; sampled: number; tracks: FaceTrack[] }>(
+        "faces",
+        { input: media.filePath, start: args.start, end: args.end, step: args.stepFrames, smoothing: args.smoothing, threshold: args.threshold },
+        helperProgress(extra as ToolExtra, "faces"),
+      );
+      let tracks = r.tracks;
+      if (args.faces === "largest" && tracks.length) tracks = [tracks.reduce((a, b) => (b.size * (b.end - b.start) > a.size * (a.end - a.start) ? b : a))];
+      else if (Array.isArray(args.faces)) tracks = tracks.filter((t) => (args.faces as number[]).includes(t.id));
+
+      let applied: unknown;
+      const mode = args.apply?.mode ?? "none";
+      if (mode !== "none" && tracks.length) {
+        if (!media.layer || !media.comp) throw new MediaError("Applying face tracks needs the footage layer (layerId/layerName), not just a file path.");
+        const { mode: _m, smoothSeconds, ...rest } = args.apply!;
+        const payload: Record<string, unknown> = { compId: media.comp.id, layerId: media.layer.id, mode, ...rest };
+        if (mode === "reframe") payload.focus = reframeFocus(tracks, r.width, r.height, smoothSeconds ?? 1);
+        else payload.tracks = tracks.map((t) => ({ id: t.id, samples: t.samples }));
+        const res = await sendCommand("applyFaces", payload, { timeoutMs: 300_000 });
+        if (res.isError) return textResult({ status: "error", faces: tracks.length, applyError: res.data }, true);
+        applied = res.data;
+      }
+
+      const content: CallToolResult["content"] = [];
+      const from = Math.min(...r.tracks.map((t) => t.start));
+      const to = Math.max(...r.tracks.map((t) => t.end));
+      const times = r.tracks.length ? [...new Set(spread(3).map((p) => Math.round((from + p * (to - from)) * 10) / 10))] : [];
+      if (times.length) {
+        const info = await videoInfo(media.filePath);
+        const fps = 10;
+        const grabbed = await grabFrames(media.filePath, info, fps, times.map((t) => Math.round(t * fps)), 320);
+        const cells: Array<{ image: Rgba; label: string }> = [];
+        for (const t of times) {
+          const image = grabbed.get(Math.round(t * fps));
+          if (!image) continue;
+          const scale = r.width / image.width;
+          for (const tr of r.tracks) {
+            const s = tr.samples.reduce((best, x) => (Math.abs(x[0] - t) < Math.abs(best[0] - t) ? x : best), tr.samples[0]);
+            if (Math.abs(s[0] - t) > 0.25) continue;
+            drawRect(image, s[1] - s[3] / 2, s[2] - s[4] / 2, s[3], s[4], scale, [0, 255, 0], `f${tr.id}`);
+          }
+          cells.push({ image, label: `${t.toFixed(1)}s` });
+        }
+        if (cells.length) content.push(jpegContent(await sheetJpeg(cells, Math.min(3, cells.length))));
+      }
+      const shot = (size: number) => (size >= 0.28 ? "closeup" : size >= 0.1 ? "medium" : "wide");
+      content.push({
+        type: "text",
+        text: JSON.stringify(
+          compact({
+            status: "success",
+            frameSize: `${r.width}x${r.height}`,
+            framesChecked: r.sampled,
+            faces: r.tracks.map((t) => ({ id: t.id, from: t.start, to: t.end, size: t.size, framing: shot(t.size), center: t.center, samples: args.includeSamples ? t.samples : undefined })),
+            applied,
+            note: r.tracks.length ? undefined : "No faces found. Try a lower threshold, or check the footage has visible faces.",
+          }),
+        ),
+      });
+      return { content };
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Scenepacks: index a footage folder once, then search it
+// ---------------------------------------------------------------------------
+
+const SEARCH_MODEL = process.env.AE_MCP_SEARCH_MODEL || "siglip-b16";
+
+server.registerTool(
+  "index-footage",
+  {
+    description:
+      "Prepare a footage folder (scenepack, movie, episodes) for search-footage: splits every video into shots and stores per shot the look, camera motion, faces, sharpness, " +
+      "dialogue (speech-to-text) and image-search vectors. Runs once; later calls only add new or changed files.",
+    inputSchema: {
+      folderPath: z.string(),
+      recursive: z.boolean().optional().describe("Default true"),
+      transcribe: z.boolean().optional().describe("Dialogue search (default true)"),
+      language: z.string().optional(),
+      framesPerShot: z.number().int().min(1).max(6).optional().describe("Default 3"),
+      reindex: z.boolean().optional().describe("Rebuild everything"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const root = resolveUserPath(args.folderPath);
+      if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new MediaError(`Folder not found: ${root}`);
+      ensureBridgeDir();
+      const dir = indexDir(root, BRIDGE_DIR);
+      const index = args.reindex ? { version: INDEX_VERSION, model: SEARCH_MODEL, root, files: {} } : loadIndex(dir, root, SEARCH_MODEL);
+      const videos = listMedia(root, args.recursive !== false).filter((f) => kindOf(f) === "video" && !f.includes(".ae-mcp-index"));
+      const progress = progressReporter("indexing", extra as ToolExtra);
+      const started = Date.now();
+      let added = 0;
+      const failed: Array<{ file: string; error: string }> = [];
+      const seen = new Set<string>();
+      for (const [i, file] of videos.entries()) {
+        const rel = path.relative(root, file);
+        seen.add(rel);
+        const stat = fs.statSync(file);
+        const known = index.files[rel];
+        const wantSpeech = args.transcribe !== false;
+        if (known && known.size === stat.size && known.mtimeMs === stat.mtimeMs && (known.transcribed || !wantSpeech || !known.hasAudio)) continue;
+        await progress?.(i, `${i + 1}/${videos.length} ${rel}`).catch(() => {});
+        try {
+          const a = await cached("clip", file, { fps: 15 }, () => analyseVideo(file, { fps: 15 }));
+          const shots = a.shots.filter((s) => !s.black && s.duration >= 0.2);
+          const per = args.framesPerShot ?? 3;
+          const times: number[] = [];
+          const rows: Array<[number, number]> = [];
+          for (const s of shots) {
+            const from = times.length;
+            for (const p of spread(per)) times.push(Math.round((s.start + p * s.duration) * 1000) / 1000);
+            rows.push([from, times.length]);
+          }
+          const vecPath = vectorFile(dir, rel);
+          const emb = await workerCall<{ frames: Array<{ t: number; faces: number; faceSize: number; sharp: number }>; dim: number; count: number }>(
+            "embed",
+            { input: file, times, output: vecPath, faces: true, model: SEARCH_MODEL },
+            helperProgress(extra as ToolExtra, `indexing ${rel}`),
+          );
+          if (emb.count !== times.length) throw new MediaError(`Read ${emb.count} of ${times.length} frames; the file may be damaged.`);
+          let segments: Segment[] = [];
+          if (wantSpeech && a.info.hasAudio) {
+            const wav = tempWav();
+            try {
+              await extractAudio(file, wav, 16000);
+              segments = (await runHelper<{ segments: Segment[] }>("transcribe", { input: wav, language: args.language }, helperProgress(extra as ToolExtra, `transcribing ${rel}`))).segments;
+            } catch (error) {
+              failed.push({ file: rel, error: `dialogue: ${error instanceof Error ? error.message : error}` });
+            } finally {
+              fs.rm(wav, { force: true }, () => {});
+            }
+          }
+          index.files[rel] = {
+            file: rel,
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            duration: a.info.duration,
+            width: a.info.width,
+            height: a.info.height,
+            fps: a.info.fps,
+            hasAudio: a.info.hasAudio,
+            transcribed: wantSpeech && a.info.hasAudio && segments.length >= 0,
+            dim: emb.dim,
+            shots: shots.map((s, k) => {
+              const frames = emb.frames.slice(rows[k][0], rows[k][1]);
+              // Words, not segments: a segment can run across a cut or a long pause.
+              const speech = segments
+                .flatMap((g) => (g.words.length ? g.words : [[g.start, g.end, g.text, 1] as Word]))
+                .filter(([a, b]) => (a + b) / 2 >= s.start && (a + b) / 2 < s.end)
+                .map(([, , w]) => w.trim())
+                .join(" ")
+                .slice(0, 300);
+              return {
+                id: `${rel}#${k + 1}`,
+                file: rel,
+                n: k + 1,
+                start: s.start,
+                end: s.end,
+                camera: s.camera,
+                ease: s.ease,
+                motion: s.motion,
+                activity: s.activity,
+                luma: s.luma,
+                sat: s.saturation,
+                warmth: s.warmth,
+                colors: s.palette,
+                faces: Math.max(0, ...frames.map((f) => f.faces)),
+                faceSize: Math.max(0, ...frames.map((f) => f.faceSize)),
+                sharp: frames.reduce((t, f) => t + f.sharp, 0) / Math.max(1, frames.length),
+                speech: speech || undefined,
+                rows: rows[k],
+              };
+            }),
+          };
+          saveIndex(dir, index);
+          added++;
+        } catch (error) {
+          failed.push({ file: rel, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      for (const rel of Object.keys(index.files)) if (!seen.has(rel)) delete index.files[rel];
+      saveIndex(dir, index);
+      const files = Object.values(index.files);
+      return textResult({
+        status: failed.length && !added ? "error" : "success",
+        folder: root,
+        index: dir,
+        files: files.length,
+        newOrUpdated: added,
+        shots: files.reduce((t, f) => t + f.shots.length, 0),
+        hours: Math.round((files.reduce((t, f) => t + f.duration, 0) / 3600) * 100) / 100,
+        withDialogue: files.filter((f) => f.transcribed).length,
+        seconds: Math.round((Date.now() - started) / 1000),
+        failed: failed.length ? failed : undefined,
+      });
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
+);
+
+server.registerTool(
+  "search-footage",
+  {
+    description:
+      "Find shots in an indexed footage folder (index-footage first) without watching it: describe the picture (\"close-up of a woman crying in the rain\"), " +
+      "quote dialogue, or give a reference frame to match; filter by length, framing, faces, camera move, brightness, sharpness. " +
+      "Returns the best shots with exact file/in/out and one contact sheet (several frames per shot). Use exclude to page past shots already seen or used.",
+    inputSchema: {
+      folderPath: z.string(),
+      query: z.string().optional().describe("What the shot looks like"),
+      dialogue: z.string().optional().describe("Words spoken in the shot"),
+      similarTo: z.object({ file: z.string(), time: z.number().min(0) }).optional().describe("Match a frame (e.g. from a reference video)"),
+      minDuration: z.number().min(0).optional(),
+      maxDuration: z.number().positive().optional(),
+      shotType: z.enum(["closeup", "medium", "wide"]).optional(),
+      minFaces: z.number().int().min(0).optional(),
+      maxFaces: z.number().int().min(0).optional(),
+      camera: z.string().optional().describe("e.g. static, pan, zoom in, handheld"),
+      brightness: z.enum(["dark", "mid", "bright"]).optional(),
+      sharpOnly: z.boolean().optional().describe("Skip the blurriest quarter"),
+      files: z.array(z.string()).optional().describe("Only files whose path contains one of these"),
+      exclude: z.array(z.string()).optional().describe("Shot ids to skip"),
+      limit: z.number().int().min(1).max(30).optional().describe("Default 10"),
+      framesPerShot: z.number().int().min(1).max(4).optional().describe("Default 3"),
+      sheet: z.boolean().optional(),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async (args, extra) => {
+    try {
+      const root = resolveUserPath(args.folderPath);
+      ensureBridgeDir();
+      const dir = indexDir(root, BRIDGE_DIR);
+      const index = loadIndex(dir, root, SEARCH_MODEL);
+      if (!Object.keys(index.files).length) throw new MediaError(`No index for ${root}. Run index-footage on it first.`);
+      if (!args.query && !args.dialogue && !args.similarTo && args.shotType === undefined && args.camera === undefined) {
+        throw new MediaError("Give query, dialogue or similarTo (or at least a filter).");
+      }
+      let query: number[] | undefined;
+      if (args.query) {
+        query = (await workerCall<{ vectors: number[][] }>("text", { texts: [args.query], model: SEARCH_MODEL }, helperProgress(extra as ToolExtra, "search"))).vectors[0];
+      } else if (args.similarTo) {
+        const file = resolveUserPath(args.similarTo.file);
+        if (!fs.existsSync(file)) throw new MediaError(`File not found: ${file}`);
+        query = (await workerCall<{ vector: number[] }>("frame", { input: file, time: args.similarTo.time, model: SEARCH_MODEL })).vector;
+      }
+      const ranked = rankShots(index, (rel) => loadVectors(vectorFile(dir, rel)), {
+        query,
+        dialogue: args.dialogue,
+        filters: {
+          minDuration: args.minDuration,
+          maxDuration: args.maxDuration,
+          shotType: args.shotType,
+          minFaces: args.minFaces,
+          maxFaces: args.maxFaces,
+          camera: args.camera,
+          brightness: args.brightness,
+          sharpOnly: args.sharpOnly,
+          files: args.files,
+          exclude: args.exclude,
+        },
+      });
+      const top = ranked.slice(0, args.limit ?? 10);
+      const content: CallToolResult["content"] = [];
+      if (args.sheet !== false && top.length) {
+        const per = args.framesPerShot ?? 3;
+        const fps = 10;
+        const cells: Array<{ image: Rgba; label: string }> = [];
+        const byFile = new Map<string, number[]>();
+        const want = top.map((r) => spread(per).map((p) => Math.round((r.shot.start + p * (r.shot.end - r.shot.start)) * fps)));
+        top.forEach((r, i) => byFile.set(r.shot.file, [...(byFile.get(r.shot.file) ?? []), ...want[i]]));
+        const grabbed = new Map<string, Map<number, Rgba>>();
+        for (const [rel, frames] of byFile) {
+          const file = path.join(root, rel);
+          const f = index.files[rel];
+          grabbed.set(rel, await grabFrames(file, { duration: f.duration, width: f.width, height: f.height, fps: f.fps, hasAudio: f.hasAudio, hasVideo: true, aspect: f.width / f.height }, fps, frames, 176));
+        }
+        const cellH = Math.max(...[...grabbed.values()].flatMap((m) => [...m.values()].map((im) => im.height)), 1);
+        top.forEach((r, i) => {
+          want[i].forEach((frame, k) => {
+            const image = grabbed.get(r.shot.file)?.get(frame) ?? { width: 176, height: cellH, data: new Uint8Array(176 * cellH * 4) };
+            cells.push({ image: image.height === cellH ? image : padTo(image, 176, cellH), label: k === 0 ? `r${i + 1} ${(frame / fps).toFixed(1)}s` : `${(frame / fps).toFixed(1)}s` });
+          });
+        });
+        content.push(jpegContent(await sheetJpeg(cells, Math.max(1, Math.floor(6 / per)) * per)));
+      }
+      content.push({
+        type: "text",
+        text: JSON.stringify(
+          compact({
+            status: "success",
+            searched: ranked.length,
+            columns: ["r", "id", "file", "in", "out", "dur", "score", "framing", "faces", "camera", "luma", "dialogue"],
+            results: top.map((r, i) => [
+              i + 1,
+              r.shot.id,
+              path.join(root, r.shot.file),
+              r.shot.start,
+              r.shot.end,
+              Math.round((r.shot.end - r.shot.start) * 100) / 100,
+              Math.round(r.score * 1000) / 1000,
+              shotType(r.shot),
+              r.shot.faces,
+              r.shot.camera,
+              r.shot.luma,
+              r.shot.speech ? r.shot.speech.slice(0, 90) : undefined,
+            ]),
+            sheet: content.length ? "rows: r<rank>, frames from start to end of each shot" : undefined,
+          }),
+        ),
+      });
+      return { content };
+    } catch (error) {
+      return errorResult(error);
+    }
+  },
 );
 
 // ---------------------------------------------------------------------------

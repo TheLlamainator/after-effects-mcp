@@ -217,6 +217,8 @@ const GLYPHS: Record<string, string[]> = {
   s: ["000", "011", "110", "011", "110"],
   c: ["000", "011", "100", "100", "011"],
   x: ["000", "101", "010", "010", "101"],
+  f: ["011", "010", "111", "010", "010"],
+  r: ["000", "011", "100", "100", "100"],
   "#": ["101", "111", "101", "111", "101"],
   ":": ["000", "010", "000", "010", "000"],
   "/": ["001", "001", "010", "100", "100"],
@@ -317,4 +319,23 @@ export function toGray(image: Rgba): Float32Array {
     out[p] = 0.299 * image.data[i] + 0.587 * image.data[i + 1] + 0.114 * image.data[i + 2];
   }
   return out;
+}
+
+/** Outline of a rectangle given in source pixels (scale = source px per image px), with an optional label. */
+export function drawRect(image: Rgba, x: number, y: number, w: number, h: number, scale: number, color: [number, number, number] = [0, 255, 0], label?: string): void {
+  const x0 = Math.round(x / scale);
+  const y0 = Math.round(y / scale);
+  const x1 = Math.round((x + w) / scale);
+  const y1 = Math.round((y + h) / scale);
+  for (let t = 0; t < 2; t++) {
+    for (let px = x0; px <= x1; px++) {
+      blend(image, px, y0 + t, color, 1);
+      blend(image, px, y1 - t, color, 1);
+    }
+    for (let py = y0; py <= y1; py++) {
+      blend(image, x0 + t, py, color, 1);
+      blend(image, x1 - t, py, color, 1);
+    }
+  }
+  if (label) drawText(image, label, x0 + 2, Math.max(0, y0 - 14), 2, color);
 }

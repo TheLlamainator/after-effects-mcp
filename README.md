@@ -24,6 +24,8 @@ Control Adobe After Effects from an AI assistant through MCP. A small bridge pan
 - **Reusable motion.** Copy animation between layers or save it to a library and apply it later.
 - **Subtitles and beats.** Gets subtitles from sidecar files or embedded tracks, or transcribes speech locally with word timings (faster-whisper, on the GPU if there is one), and adds them as captions or markers. Finds tempo, beats and downbeats in music (librosa) for cutting on the beat.
 - **Make it like this.** Studies a reference edit locally (cuts, dissolves, fades, shot lengths, camera moves and their easing, look, cuts on the beat) and surveys your clips folder, sending the assistant numbers and one contact sheet instead of hundreds of frames. Then builds the whole edit in one call.
+- **Searches scenepacks.** Indexes hours of footage once (shots, look, faces, dialogue, image-search vectors), then finds shots by description, quoted dialogue or a reference frame in milliseconds, without watching anything.
+- **Face tracking.** Finds and follows every face automatically, then adds nulls that follow each face (with head tilt), face masks, face blur, or a vertical reframe that follows the speaker.
 - **Audio-aware.** Analyze WAV files and turn peaks into markers.
 
 ## Requirements
@@ -251,6 +253,16 @@ The `recreate-style` prompt runs the whole workflow: analyse the reference, surv
 
 Why this is cheap: frames are analysed locally by ffmpeg and the server, not by the model. A 3-minute reference costs roughly one image (about 1,000 tokens) plus a short table, instead of thousands of frames.
 
+### Scenepacks and faces
+
+| Tool | What it does |
+|---|---|
+| `index-footage` | Prepares a folder of footage (scenepack, movie, episodes) for search, once: splits every video into shots and stores per shot the look, camera move, faces and framing, sharpness, dialogue (speech-to-text) and image-search vectors (SigLIP). Later runs only add new or changed files |
+| `search-footage` | Finds shots in an indexed folder by description ("close-up of a woman crying in the rain"), quoted dialogue, or similarity to a frame (for example a shot of the reference you are recreating). Filters: length, close-up/medium/wide, faces, camera move, brightness, sharpness, files, exclude. Returns exact file/in/out plus one contact sheet with several frames per result |
+| `track-faces` | Finds and follows faces (OpenCV YuNet): a stable ID per person, box, eyes, nose, mouth and head tilt per frame. Applies as a null per face (parented to the footage, follows position and tilt, Face Height slider), animated face masks, pixelate/blur, or a new vertical (9:16) comp that follows the largest face. Returns a check image with labelled boxes |
+
+Search setup: `npm run setup-media -- --search` (adds PyTorch and open_clip, about 3 GB). The search model (about 800 MB) and the face model (about 300 KB) download on first use. Indexing runs on the GPU; searching takes milliseconds.
+
 ### Markers and audio
 
 | Tool | What it does |
@@ -290,6 +302,10 @@ Why this is cheap: frames are analysed locally by ffmpeg and the server, not by 
 
 **Make a video like a reference:** use the `recreate-style` prompt, or ask: "Make a video like D:/ref/inspo.mp4 with my clips in D:/footage/trip". The assistant runs `analyze-video`, `analyze-clips` and `detect-beats`, plans the shot list, calls `build-edit`, then refines the look and checks it with `preview`.
 
+**Edit from a scenepack:** `index-footage` on the folder once → `search-footage` per idea ("slow-motion hair flip", dialogue "I'm not going back", or `similarTo` a frame of the reference) with `exclude` for shots already used → `build-edit` with the chosen in/out times.
+
+**Faces:** `track-faces` on a footage layer with `apply: { mode: "null" }` and parent captions or stickers to the face null; `mode: "blur"` to hide faces; `mode: "reframe"` to make a 9:16 version that follows the speaker.
+
 **Reuse motion:** `save-animation` from a finished layer, then `apply-animation` to other layers with `timeOffset` to stagger them.
 
 ## Configuration
@@ -305,6 +321,7 @@ Environment variables for the MCP server:
 | `AE_MCP_ANIMATION_DIR` | `<bridge folder>/animations` | Animation library folder |
 | `AE_MCP_ALLOW_RAW_SCRIPTS` | off | Set to `1` to offer `execute-script` |
 | `AE_MCP_PYTHON` | `.venv-media` | Python with faster-whisper and librosa, if not using `npm run setup-media` |
+| `AE_MCP_SEARCH_MODEL` | `siglip-b16` | Image-search model for index/search: `siglip-b16`, `clip-b32` (faster) or `clip-l14` (more accurate). Changing it needs a re-index |
 | `AE_MCP_FFMPEG` | `ffmpeg` on PATH | ffmpeg executable (ffprobe is looked for next to it) |
 
 `execute-script` also needs **Allow raw ExtendScript** ticked in the bridge panel (Window > mcp-bridge-auto.jsx), so arbitrary code never runs without both switches. Everything else runs without the panel.
@@ -318,9 +335,10 @@ Environment variables for the MCP server:
 - `src/image.ts` - PNG decode/encode, resizing, grids, markers and contact sheets (no native dependencies)
 - `src/tracker.ts` - point tracker (normalized cross-correlation with sub-pixel refinement)
 - `src/expressions.ts` - expression presets
+- `src/footage.ts` - footage index and search ranking
 - `src/video.ts` - edit analysis: cut/dissolve/fade detection, camera motion, look, contact sheets
 - `src/media.ts` - subtitles (SRT/VTT, ffprobe/ffmpeg) and the Python helper runner
-- `src/scripts/media_tools.py` - speech-to-text (faster-whisper) and beat detection (librosa)
+- `src/scripts/media_tools.py` - speech-to-text (faster-whisper), beat detection (librosa), face tracking (OpenCV) and image search (open_clip)
 - `setup-media.js` - sets up the Python environment for those
 - `src/scripts/mcp-bridge-auto.jsx` - the After Effects bridge (ExtendScript): startup script and optional panel
 - `install-bridge.js` - installer (`--system` also installs into the application's Startup folder)

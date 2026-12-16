@@ -2,7 +2,7 @@
 
 Run as: python media_tools.py <command>, with JSON arguments on stdin.
 Writes "PROGRESS <json>" lines while working and one "RESULT <json>" line at the end.
-Commands: check, transcribe, beats.
+Commands: check, transcribe, beats, and serve (a long-running worker for faces and image search).
 """
 import glob
 import json
@@ -165,11 +165,327 @@ def beats(args):
     }
 
 
-COMMANDS = {"check": check, "transcribe": transcribe, "beats": beats}
+# ---------------------------------------------------------------------------
+# Faces (OpenCV YuNet) and image search embeddings (open_clip)
+# ---------------------------------------------------------------------------
+
+MODELS_DIR = os.path.join(os.path.expanduser("~"), ".cache", "ae-mcp", "models")
+YUNET = ("face_detection_yunet_2023mar.onnx",
+         "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx")
+CLIP_MODELS = {
+    "siglip-b16": ("ViT-B-16-SigLIP", "webli"),
+    "clip-b32": ("ViT-B-32", "laion2b_s34b_b79k"),
+    "clip-l14": ("ViT-L-14", "laion2b_s32b_b82k"),
+}
+_cache = {}
+
+
+def model_file(name, url):
+    path = os.path.join(MODELS_DIR, name)
+    if not os.path.exists(path):
+        import urllib.request
+
+        os.makedirs(MODELS_DIR, exist_ok=True)
+        emit("PROGRESS", {"message": "Downloading " + name})
+        urllib.request.urlretrieve(url, path + ".part")
+        os.replace(path + ".part", path)
+    return path
+
+
+def detect_faces(frame, threshold=0.6, max_width=640):
+    """Faces as [x, y, w, h, 10 landmark coords (right eye, left eye, nose, right/left mouth corner), score] in frame pixels."""
+    import cv2
+
+    h, w = frame.shape[:2]
+    s = min(1.0, max_width / float(w))
+    small = cv2.resize(frame, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA) if s < 1 else frame
+    det = _cache.get("yunet")
+    if det is None:
+        det = cv2.FaceDetectorYN.create(model_file(*YUNET), "", (small.shape[1], small.shape[0]), threshold, 0.3, 50)
+        _cache["yunet"] = det
+    det.setInputSize((small.shape[1], small.shape[0]))
+    det.setScoreThreshold(threshold)
+    _, faces = det.detect(small)
+    out = []
+    if faces is not None:
+        for f in faces:
+            out.append([float(v) / s for v in f[:14]] + [float(f[14])])
+    return out
+
+
+def frames_at(path, start=0.0, end=None, step=1, times=None):
+    """Yields (time, frame) every `step` frames from start to end, or the frame nearest each of the sorted `times`."""
+    import cv2
+
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise RuntimeError("OpenCV could not open " + path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    if times:
+        start = max(0.0, times[0] - 1.0)
+    if start:
+        cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000.0)
+    n = 0
+    ti = 0
+    first_t = None
+    try:
+        while True:
+            if not cap.grab():
+                break
+            t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+            if first_t is None:
+                first_t = t
+            if t <= 0 and n > 0:
+                t = (first_t or 0) + n / fps
+            n += 1
+            if end is not None and t > end:
+                break
+            if times is not None:
+                if ti >= len(times):
+                    break
+                if t + 0.5 / fps < times[ti]:
+                    continue
+                ok, frame = cap.retrieve()
+                while ti < len(times) and t + 0.5 / fps >= times[ti]:
+                    if ok:
+                        yield times[ti], frame
+                    ti += 1
+            elif (n - 1) % step == 0:
+                ok, frame = cap.retrieve()
+                if ok:
+                    yield t, frame
+    finally:
+        cap.release()
+    _cache["last_fps"] = fps
+    _cache["last_total"] = total
+
+
+def iou(a, b):
+    ax2, ay2, bx2, by2 = a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]
+    iw = max(0.0, min(ax2, bx2) - max(a[0], b[0]))
+    ih = max(0.0, min(ay2, by2) - max(a[1], b[1]))
+    inter = iw * ih
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0 else 0.0
+
+
+def smooth_series(values, amount):
+    """Zero-lag smoothing: exponential forwards then backwards."""
+    if amount <= 0 or len(values) < 3:
+        return values
+    alpha = max(0.05, 1.0 - amount * 0.9)
+    fwd = []
+    acc = values[0]
+    for v in values:
+        acc = acc + alpha * (v - acc)
+        fwd.append(acc)
+    out = [0.0] * len(fwd)
+    acc = fwd[-1]
+    for i in range(len(fwd) - 1, -1, -1):
+        acc = acc + alpha * (fwd[i] - acc)
+        out[i] = acc
+    return out
+
+
+def faces(args):
+    """Detects faces through a video and links them into tracks (one ID per person per continuous appearance)."""
+    path = args["input"]
+    step = int(args.get("step", 1))
+    max_gap = float(args.get("maxGap", 0.5))
+    min_track = float(args.get("minTrack", 0.3))
+    smoothing = float(args.get("smoothing", 0.5))
+    threshold = float(args.get("threshold", 0.6))
+    tracks = []
+    active = []
+    width = height = 0
+    count = 0
+    for t, frame in frames_at(path, float(args.get("start") or 0), args.get("end"), step):
+        height, width = frame.shape[:2]
+        dets = detect_faces(frame, threshold)
+        count += 1
+        if count % 30 == 0:
+            emit("PROGRESS", {"done": t, "message": "%d faces at %.1fs" % (len(dets), t)})
+        active = [tr for tr in active if t - tr["samples"][-1][0] <= max_gap]
+        pairs = []
+        for ti, tr in enumerate(active):
+            last = tr["samples"][-1]
+            vx, vy = tr.get("v", (0.0, 0.0))
+            dt = t - last[0]
+            pred = [last[1] - last[3] / 2 + vx * dt, last[2] - last[4] / 2 + vy * dt, last[3], last[4]]
+            for di, d in enumerate(dets):
+                overlap = iou(pred, d[:4])
+                dist = ((pred[0] + pred[2] / 2 - d[0] - d[2] / 2) ** 2 + (pred[1] + pred[3] / 2 - d[1] - d[3] / 2) ** 2) ** 0.5
+                near = dist < 0.6 * max(pred[2], d[2])
+                if overlap > 0.1 or near:
+                    pairs.append((overlap - dist / max(1.0, pred[2]) * 0.1, ti, di))
+        pairs.sort(reverse=True)
+        used_t, used_d = set(), set()
+        for _, ti, di in pairs:
+            if ti in used_t or di in used_d:
+                continue
+            used_t.add(ti)
+            used_d.add(di)
+            tr = active[ti]
+            d = dets[di]
+            sample = [t, d[0] + d[2] / 2, d[1] + d[3] / 2, d[2], d[3], d[14]] + d[4:14]
+            last = tr["samples"][-1]
+            dt = max(1e-3, t - last[0])
+            tr["v"] = ((sample[1] - last[1]) / dt, (sample[2] - last[2]) / dt)
+            tr["samples"].append(sample)
+        for di, d in enumerate(dets):
+            if di not in used_d:
+                tr = {"id": len(tracks) + 1, "samples": [[t, d[0] + d[2] / 2, d[1] + d[3] / 2, d[2], d[3], d[14]] + d[4:14]]}
+                tracks.append(tr)
+                active.append(tr)
+
+    result = []
+    for tr in tracks:
+        s = tr["samples"]
+        if s[-1][0] - s[0][0] < min_track or len(s) < 3:
+            continue
+        # Fill short gaps by interpolation so keyframes stay evenly spaced.
+        filled = [s[0]]
+        frame_dt = min((b[0] - a[0]) for a, b in zip(s, s[1:])) if len(s) > 1 else 0
+        for a, b in zip(s, s[1:]):
+            gap = b[0] - a[0]
+            if frame_dt > 0 and gap > frame_dt * 1.5:
+                steps = int(round(gap / frame_dt))
+                for k in range(1, steps):
+                    f = k / float(steps)
+                    filled.append([a[i] + (b[i] - a[i]) * f for i in range(len(a))])
+            filled.append(b)
+        cols = list(zip(*filled))
+        cols = [cols[0]] + [smooth_series(list(c), smoothing) if i not in (0, 5) else list(c) for i, c in enumerate(cols) if i > 0]
+        samples = [[round(v, 3) if i == 0 else round(v, 1) for i, v in enumerate(row)] for row in zip(*cols)]
+        sizes = [r[4] for r in samples]
+        result.append({
+            "id": len(result) + 1,
+            "start": samples[0][0],
+            "end": samples[-1][0],
+            "samples": samples,
+            "size": round(sum(sizes) / len(sizes) / max(1, height), 3),
+            "center": [round(sum(r[1] for r in samples) / len(samples), 1), round(sum(r[2] for r in samples) / len(samples), 1)],
+        })
+    return {"width": width, "height": height, "sampled": count, "tracks": result,
+            "sampleColumns": ["t", "cx", "cy", "w", "h", "score", "rEyeX", "rEyeY", "lEyeX", "lEyeY", "noseX", "noseY", "rMouthX", "rMouthY", "lMouthX", "lMouthY"]}
+
+
+def clip_model(name):
+    import open_clip
+    import torch
+
+    name = name or "siglip-b16"
+    if name not in _cache:
+        arch, pretrained = CLIP_MODELS[name]
+        emit("PROGRESS", {"message": "Loading image search model " + name})
+        model, _, preprocess = open_clip.create_model_and_transforms(arch, pretrained=pretrained)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = model.to(device).eval()
+        _cache[name] = (model, preprocess, open_clip.get_tokenizer(arch), device)
+    return _cache[name]
+
+
+def embed_images(images, name):
+    import torch
+
+    model, preprocess, _, device = clip_model(name)
+    out = []
+    with torch.no_grad(), torch.autocast(device_type=device, enabled=device == "cuda"):
+        for i in range(0, len(images), 32):
+            batch = torch.stack([preprocess(im) for im in images[i:i + 32]]).to(device)
+            feats = model.encode_image(batch).float()
+            out.append(torch.nn.functional.normalize(feats, dim=-1).cpu())
+    return torch.cat(out).numpy()
+
+
+def to_pil(frame):
+    import cv2
+    from PIL import Image
+
+    return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+
+def embed(args):
+    """Embeds the frames at the given times into args.output (float32 rows) and measures faces and sharpness."""
+    import cv2
+    import numpy as np
+
+    times = sorted(args["times"])
+    images, info = [], []
+    for t, frame in frames_at(args["input"], times=times):
+        h, w = frame.shape[:2]
+        found = detect_faces(frame, 0.7) if args.get("faces", True) else []
+        gray = cv2.cvtColor(cv2.resize(frame, (256, max(1, round(256 * h / w)))), cv2.COLOR_BGR2GRAY)
+        info.append({
+            "t": round(t, 3),
+            "faces": len(found),
+            "faceSize": round(max([f[3] for f in found], default=0) / h, 3),
+            "sharp": round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 1),
+        })
+        images.append(to_pil(frame))
+        if len(images) % 64 == 0:
+            emit("PROGRESS", {"done": t, "message": "frame %d/%d" % (len(images), len(times))})
+    if not images:
+        raise RuntimeError("No frames could be read.")
+    vectors = embed_images(images, args.get("model")).astype(np.float32)
+    vectors.tofile(args["output"])
+    return {"frames": info, "dim": int(vectors.shape[1]), "count": int(vectors.shape[0])}
+
+
+def embed_text(args):
+    import torch
+
+    model, _, tokenizer, device = clip_model(args.get("model"))
+    with torch.no_grad():
+        feats = model.encode_text(tokenizer(args["texts"]).to(device)).float()
+    return {"vectors": torch.nn.functional.normalize(feats, dim=-1).cpu().numpy().round(5).tolist()}
+
+
+def embed_frame(args):
+    frames = list(frames_at(args["input"], times=[float(args["time"])]))
+    if not frames:
+        raise RuntimeError("No frame at %ss." % args["time"])
+    return {"vector": embed_images([to_pil(frames[0][1])], args.get("model"))[0].round(5).tolist()}
+
+
+def serve(_args):
+    """Keeps models loaded: one JSON request per stdin line, answers tagged with the request id."""
+    global emit
+    plain_emit = emit
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        request = json.loads(line)
+        rid = request.get("id")
+
+        def tagged(kind, payload, rid=rid):
+            payload = dict(payload)
+            payload["id"] = rid
+            plain_emit(kind, payload)
+
+        emit = tagged
+        try:
+            data = WORKER_COMMANDS[request["command"]](request.get("args") or {})
+            tagged("RESULT", {"ok": True, "data": data})
+        except Exception as error:  # noqa: BLE001
+            tagged("RESULT", {"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+        finally:
+            emit = plain_emit
+
+
+WORKER_COMMANDS = {"faces": faces, "embed": embed, "text": embed_text, "frame": embed_frame}
+
+
+COMMANDS = {"check": check, "transcribe": transcribe, "beats": beats, "serve": serve}
 
 if __name__ == "__main__":
-    add_cuda_dlls()
     command = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if command == "serve":
+        serve({})
+        sys.exit(0)
+    # PyTorch ships its own CUDA libraries; only faster-whisper needs the pip ones on the path.
+    add_cuda_dlls()
     try:
         raw = sys.stdin.read() if command != "check" else ""
         emit("RESULT", {"ok": True, "data": COMMANDS[command](json.loads(raw) if raw.strip() else {})})

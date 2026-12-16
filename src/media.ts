@@ -245,7 +245,7 @@ export function findPython(): string | null {
   return fs.existsSync(venv) ? venv : null;
 }
 
-export const SETUP_HINT = "Run 'npm run setup-media' in the MCP server folder (installs faster-whisper and librosa into .venv-media), or set AE_MCP_PYTHON to a Python that has them.";
+export const SETUP_HINT = "Run 'npm run setup-media' in the MCP server folder (speech-to-text, beats, faces), with '-- --search' for search-footage, or set AE_MCP_PYTHON to a Python that has the packages.";
 
 /** Runs a helper command. Progress lines are passed to onProgress; resolves with the result data. */
 export function runHelper<T>(command: string, args: unknown, onProgress?: (p: { done?: number; total?: number; message?: string }) => void, timeoutMs = 3_600_000): Promise<T> {
@@ -292,4 +292,94 @@ export function runHelper<T>(command: string, args: unknown, onProgress?: (p: { 
     });
     child.stdin.end(JSON.stringify(args));
   });
+}
+
+// ---------------------------------------------------------------------------
+// Long-running helper (faces, image search): models stay loaded between calls
+// ---------------------------------------------------------------------------
+
+type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; onProgress?: (p: { done?: number; total?: number; message?: string }) => void; timer: NodeJS.Timeout };
+let worker: ReturnType<typeof spawn> | undefined;
+let workerBuffer = "";
+let workerStderr = "";
+let nextId = 1;
+let idleTimer: NodeJS.Timeout | undefined;
+const pending = new Map<number, Pending>();
+const WORKER_IDLE_MS = 10 * 60_000;
+
+function failAll(message: string) {
+  for (const [id, p] of pending) {
+    clearTimeout(p.timer);
+    p.reject(new MediaError(/No module named/.test(message) ? `${message}. ${SETUP_HINT}` : message));
+    pending.delete(id);
+  }
+}
+
+function startWorker(): ReturnType<typeof spawn> {
+  const python = findPython();
+  if (!python) throw new MediaError(`Face tracking and footage search need Python. ${SETUP_HINT}`);
+  const child = spawn(python, [MEDIA_SCRIPT, "serve"], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" } });
+  workerBuffer = "";
+  workerStderr = "";
+  child.stdout!.setEncoding("utf8");
+  child.stdout!.on("data", (chunk: string) => {
+    workerBuffer += chunk;
+    let nl;
+    while ((nl = workerBuffer.indexOf("\n")) >= 0) {
+      const line = workerBuffer.slice(0, nl).trim();
+      workerBuffer = workerBuffer.slice(nl + 1);
+      const space = line.indexOf(" ");
+      if (space < 0) continue;
+      let payload: { id?: number; ok?: boolean; data?: unknown; error?: string; done?: number; total?: number; message?: string };
+      try {
+        payload = JSON.parse(line.slice(space + 1));
+      } catch {
+        continue;
+      }
+      const p = payload.id !== undefined ? pending.get(payload.id) : undefined;
+      if (!p) continue;
+      if (line.startsWith("PROGRESS ")) p.onProgress?.(payload);
+      else if (line.startsWith("RESULT ")) {
+        clearTimeout(p.timer);
+        pending.delete(payload.id!);
+        if (payload.ok) p.resolve(payload.data);
+        else p.reject(new MediaError(/No module named/.test(payload.error ?? "") ? `${payload.error}. ${SETUP_HINT}` : payload.error ?? "failed"));
+      }
+    }
+  });
+  child.stderr!.on("data", (c) => (workerStderr = (workerStderr + c).slice(-4000)));
+  child.on("error", (e) => {
+    worker = undefined;
+    failAll(`Could not start Python: ${e.message}`);
+  });
+  child.on("close", () => {
+    worker = undefined;
+    failAll(`The media helper stopped: ${workerStderr.trim().split("\n").slice(-2).join(" ") || "no output"}`);
+  });
+  return child;
+}
+
+/** Sends one request to the long-running helper. */
+export function workerCall<T>(command: string, args: unknown, onProgress?: Pending["onProgress"], timeoutMs = 3_600_000): Promise<T> {
+  if (!worker) worker = startWorker();
+  const w = worker;
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (pending.size === 0) w.kill();
+  }, WORKER_IDLE_MS);
+  idleTimer.unref();
+  const id = nextId++;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new MediaError(`${command} took longer than ${Math.round(timeoutMs / 60000)} minutes.`));
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, onProgress, timer });
+    w.stdin!.write(JSON.stringify({ id, command, args }) + "\n");
+  });
+}
+
+export function stopWorker(): void {
+  worker?.kill();
+  worker = undefined;
 }

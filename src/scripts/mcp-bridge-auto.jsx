@@ -6385,6 +6385,165 @@ function buildEdit(args) {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Face tracks: nulls, masks, blur and auto-reframe
+// ---------------------------------------------------------------------------
+
+// Bezier ellipse around a face box (layer pixels).
+function faceEllipse(cx, cy, w, h, pad) {
+    var rx = w / 2 * pad;
+    var ry = h / 2 * pad * 1.15;
+    var k = 0.5523;
+    var shape = new Shape();
+    shape.vertices = [[cx, cy - ry], [cx + rx, cy], [cx, cy + ry], [cx - rx, cy]];
+    shape.inTangents = [[-rx * k, 0], [0, -ry * k], [rx * k, 0], [0, ry * k]];
+    shape.outTangents = [[rx * k, 0], [0, ry * k], [-rx * k, 0], [0, -ry * k]];
+    shape.closed = true;
+    return shape;
+}
+
+// Sample columns: t, cx, cy, w, h, score, rEyeX, rEyeY, lEyeX, lEyeY, ...
+function faceTimes(layer, track) {
+    var times = [];
+    for (var i = 0; i < track.samples.length; i++) {
+        times.push(sourceToCompTime(layer, track.samples[i][0]));
+    }
+    return times;
+}
+
+function addFaceMasks(layer, tracks, args) {
+    var pad = hasValue(args.padding) ? Number(args.padding) : 1.3;
+    var masks = [];
+    for (var i = 0; i < tracks.length; i++) {
+        var tr = tracks[i];
+        var mask = layer.property("ADBE Mask Parade").addProperty("ADBE Mask Atom");
+        mask.name = "Face " + tr.id;
+        mask.maskMode = MaskMode.ADD;
+        var shapes = [];
+        for (var s = 0; s < tr.samples.length; s++) {
+            var p = tr.samples[s];
+            shapes.push(faceEllipse(p[1], p[2], p[3], p[4], pad));
+        }
+        mask.property("ADBE Mask Shape").setValuesAtTimes(faceTimes(layer, tr), shapes);
+        if (hasValue(args.feather)) {
+            mask.property("ADBE Mask Feather").setValue([Number(args.feather), Number(args.feather)]);
+        }
+        masks.push(mask.name);
+    }
+    return masks;
+}
+
+function applyFaces(args) {
+    var comp = resolveComp(args);
+    var layer = resolveLayer(comp, args, true);
+    var tracks = args.tracks || [];
+    if (tracks.length === 0) {
+        throw new Error("No face tracks to apply.");
+    }
+    var mode = args.mode || "null";
+    var result = { status: "success", mode: mode, layer: layerSummary(layer), created: [] };
+    var i;
+    var s;
+
+    if (mode === "null") {
+        for (i = 0; i < tracks.length; i++) {
+            var tr = tracks[i];
+            var times = faceTimes(layer, tr);
+            var nul = comp.layers.addNull(comp.duration);
+            nul.name = (args.name || "Face") + " " + tr.id;
+            nul.moveBefore(layer);
+            nul.parent = layer;
+            var pos = [];
+            var rot = [];
+            var size = [];
+            for (s = 0; s < tr.samples.length; s++) {
+                var p = tr.samples[s];
+                pos.push([p[1], p[2]]);
+                // Head tilt from the line between the eyes (image left eye to image right eye).
+                rot.push(Math.atan2(p[9] - p[7], p[8] - p[6]) * 180 / Math.PI);
+                size.push(p[4]);
+            }
+            var transform = nul.property("ADBE Transform Group");
+            transform.property("ADBE Position").setValuesAtTimes(times, pos);
+            if (args.rotation !== false) {
+                transform.property("ADBE Rotate Z").setValuesAtTimes(times, rot);
+            }
+            var slider = nul.property("ADBE Effect Parade").addProperty("ADBE Slider Control");
+            slider.name = "Face Height";
+            slider.property(1).setValuesAtTimes(times, size);
+            nul.inPoint = Math.max(0, times[0]);
+            nul.outPoint = Math.min(comp.duration, times[times.length - 1] + comp.frameDuration);
+            result.created.push(layerSummary(nul));
+        }
+        result.note = "Each null is parented to the footage layer and follows the face (position, head tilt; 'Face Height' slider in pixels). Parent text or graphics to it.";
+        return result;
+    }
+
+    if (mode === "mask") {
+        result.masks = addFaceMasks(layer, tracks, args);
+        return result;
+    }
+
+    if (mode === "blur") {
+        var dup = layer.duplicate();
+        dup.name = layer.name + " - face blur";
+        var parade = dup.property("ADBE Mask Parade");
+        for (s = parade.numProperties; s >= 1; s--) {
+            parade.property(s).remove();
+        }
+        addFaceMasks(dup, tracks, { padding: hasValue(args.padding) ? args.padding : 1.4, feather: hasValue(args.feather) ? args.feather : 10 });
+        if (args.style === "blur") {
+            var blur = dup.property("ADBE Effect Parade").addProperty("ADBE Gaussian Blur 2");
+            blur.property(1).setValue(hasValue(args.amount) ? Number(args.amount) : 60);
+            try { blur.property("ADBE Gaussian Blur 2-0003").setValue(1); } catch (eRepeat) {}
+        } else {
+            var mosaic = dup.property("ADBE Effect Parade").addProperty("ADBE Mosaic");
+            var blocks = hasValue(args.amount) ? Number(args.amount) : 24;
+            mosaic.property(1).setValue(blocks);
+            mosaic.property(2).setValue(Math.round(blocks * comp.height / comp.width));
+        }
+        result.created.push(layerSummary(dup));
+        return result;
+    }
+
+    if (mode === "reframe") {
+        // A new comp (default 9:16) whose framing follows args.focus [[t, x, y], ...] in source pixels/time.
+        var item = layer.source;
+        if (!item || !(item.width > 0)) {
+            throw new Error("Reframe needs a footage layer.");
+        }
+        var w = hasValue(args.width) ? Number(args.width) : 1080;
+        var h = hasValue(args.height) ? Number(args.height) : 1920;
+        var fc = app.project.items.addComp(args.name || (layer.name + " reframe"), w, h, 1, item.duration, comp.frameRate);
+        var rl = fc.layers.add(item);
+        var iw = item.width * (item.pixelAspect || 1);
+        var sc = Math.max(w / iw, h / item.height) * (hasValue(args.zoom) ? Number(args.zoom) / 100 : 1);
+        rl.property("ADBE Transform Group").property("ADBE Scale").setValue([sc * 100, sc * 100]);
+        var anchor = rl.property("ADBE Transform Group").property("ADBE Anchor Point").value;
+        var focus = args.focus || [];
+        var ftimes = [];
+        var fpos = [];
+        var maxX = (iw * sc - w) / 2;
+        var maxY = (item.height * sc - h) / 2;
+        for (s = 0; s < focus.length; s++) {
+            var px = w / 2 - sc * (focus[s][1] - anchor[0]);
+            var py = h / 2 - sc * (focus[s][2] - anchor[1]);
+            px = Math.max(w / 2 - maxX, Math.min(w / 2 + maxX, px));
+            py = Math.max(h / 2 - maxY, Math.min(h / 2 + maxY, py));
+            ftimes.push(focus[s][0]);
+            fpos.push([px, py]);
+        }
+        if (ftimes.length) {
+            rl.property("ADBE Transform Group").property("ADBE Position").setValuesAtTimes(ftimes, fpos);
+        }
+        fc.openInViewer();
+        result.composition = { id: fc.id, name: fc.name, width: w, height: h, duration: fc.duration };
+        result.created.push(layerSummary(rl));
+        return result;
+    }
+    throw new Error("Unknown mode '" + mode + "' (null, mask, blur, reframe).");
+}
+
 var COMMANDS = {
     ping: ping,
     getProjectInfo: getProjectInfo,
@@ -6459,7 +6618,8 @@ var COMMANDS = {
     getMediaSource: getMediaSource,
     addTimedMarkers: addTimedMarkers,
     addCaptions: addCaptions,
-    buildEdit: buildEdit
+    buildEdit: buildEdit,
+    applyFaces: applyFaces
 };
 
 // Commands that manage their own undo steps (they must not run inside another undo group).

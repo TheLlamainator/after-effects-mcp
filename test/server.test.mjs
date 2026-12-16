@@ -148,7 +148,7 @@ after(async () => {
 test("lists the consolidated tool set", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "preview", "screenshot", "set-comp-settings", "setup-3d", "expression", "draw", "roto-mask", "track", "get-subtitles", "detect-beats", "analyze-video", "analyze-clips", "build-edit", "import-footage", "add-to-render-queue", "check-bridge"]) {
+  for (const expected of ["get-attributes", "set-attributes", "call-method", "add-layer", "set-selection", "list-fonts", "get-render-queue", "new-project", "open-project", "close-project", "save-project", "describe-comp", "try-change", "undo", "copy-animation", "save-animation", "list-animations", "apply-animation", "get-properties", "set-property", "add-property", "remove-property", "get-keyframes", "edit-keyframes", "get-selection", "run-menu-command", "find-expression-errors", "batch", "apply-effect", "preview", "screenshot", "set-comp-settings", "setup-3d", "expression", "draw", "roto-mask", "track", "get-subtitles", "detect-beats", "analyze-video", "analyze-clips", "build-edit", "track-faces", "index-footage", "search-footage", "import-footage", "add-to-render-queue", "check-bridge"]) {
     assert.ok(names.includes(expected), `missing ${expected}`);
   }
   for (const removed of ["add-any-effect", "mcp_aftereffects_applyEffect", "mcp_aftereffects_applyEffectTemplate", "test-animation", "render-frame-preview", "get-layers", "run-script", "create-text-layer", "setLayerKeyframe"]) {
@@ -377,6 +377,17 @@ test("analyze-video finds the cut in a generated video and returns one sheet", {
   const clips = await client.callTool({ name: "analyze-clips", arguments: { folderPath: bridgeDir } });
   assert.ok(!clips.isError, JSON.stringify(clips));
   assert.ok(parse(clips).clips.some((c) => c.file === "two-shots.mp4" && c.dur > 1.9));
+});
+
+test("search-footage explains when a folder has no index", async () => {
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "ae-mcp-pack-"));
+  try {
+    const result = await client.callTool({ name: "search-footage", arguments: { folderPath: empty, query: "a dog" } });
+    assert.equal(result.isError, true);
+    assert.match(parse(result).message, /index-footage/);
+  } finally {
+    fs.rmSync(empty, { recursive: true, force: true });
+  }
 });
 
 test("analyze-audio-waveform reports a missing file as an error", async () => {

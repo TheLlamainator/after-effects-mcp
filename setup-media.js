@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Sets up the optional speech-to-text and beat-detection tools: a private Python environment
 // (.venv-media) with faster-whisper and librosa, plus CUDA libraries when an NVIDIA GPU is present.
-// Usage: npm run setup-media [-- --cpu] [-- --python <path to python>]
+// Usage: npm run setup-media [-- --search] [-- --cpu] [-- --python <path to python>]
+//   --search also installs PyTorch and open_clip for search-footage (about 3 GB).
 import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -13,6 +14,7 @@ const isWindows = process.platform === 'win32';
 const venvPython = isWindows ? path.join(venv, 'Scripts', 'python.exe') : path.join(venv, 'bin', 'python');
 const argv = process.argv.slice(2);
 const cpuOnly = argv.includes('--cpu');
+const withSearch = argv.includes('--search');
 const pythonArg = argv.includes('--python') ? argv[argv.indexOf('--python') + 1] : undefined;
 
 function works(cmd, args) {
@@ -50,12 +52,19 @@ if (!fs.existsSync(venvPython)) {
   run(python[0], [...python[1], '-m', 'venv', venv]);
 }
 
-const packages = ['faster-whisper>=1.1', 'librosa>=0.10', 'soundfile'];
-if (hasNvidiaGpu()) {
+const gpu = hasNvidiaGpu();
+const packages = ['faster-whisper>=1.1', 'librosa>=0.10', 'soundfile', 'opencv-python-headless>=4.8'];
+if (gpu) {
   packages.push('nvidia-cublas-cu12', 'nvidia-cudnn-cu12==9.*');
 }
 run(venvPython, ['-m', 'pip', 'install', '--upgrade', 'pip']);
 run(venvPython, ['-m', 'pip', 'install', '--upgrade', ...packages]);
+if (withSearch) {
+  const torchArgs = ['-m', 'pip', 'install', 'torch', 'torchvision'];
+  if (gpu) torchArgs.push('--index-url', 'https://download.pytorch.org/whl/cu126');
+  run(venvPython, torchArgs);
+  run(venvPython, ['-m', 'pip', 'install', 'open_clip_torch', 'timm', 'transformers', 'sentencepiece']);
+}
 
 const check = spawnSync(venvPython, [path.join(root, 'src', 'scripts', 'media_tools.py'), 'check'], { encoding: 'utf8' });
 console.log(check.stdout.trim());

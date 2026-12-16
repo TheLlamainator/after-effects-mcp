@@ -29,6 +29,9 @@ After Effects MCP - How To Use
   detect-beats (tempo, beats, downbeats -> markers)
 - Inspiration: "make a video like <reference.mp4> with my clips in <folder>"
   uses analyze-video, analyze-clips and build-edit (ffmpeg needed).
+- Scenepacks: "index D:/packs/show" once, then "find a close-up of ... in it"
+  (search setup: npm run setup-media -- --search).
+- Faces: track-faces follows faces (nulls, masks, blur, 9:16 reframe).
 
 5) Check it works
 - Ask the assistant to run check-bridge, then describe-comp and preview.

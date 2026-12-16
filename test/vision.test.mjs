@@ -204,3 +204,36 @@ test("ease labels and palette", () => {
   for (let i = 0; i < 100; i++) px.set(i < 70 ? [250, 0, 0] : [0, 0, 250], i * 3);
   assert.deepEqual(video.palette(px, 2), ["#fa0000", "#0000fa"]);
 });
+
+const footage = await import(new URL("../build/footage.js", import.meta.url));
+
+test("footage search ranks by picture, dialogue and filters", () => {
+  const shot = (n, extra) => ({ id: `a.mp4#${n}`, file: "a.mp4", n, start: n, end: n + 2, camera: "static", ease: "none", motion: 0, activity: 0, luma: 0.5, sat: 0.5, warmth: 0, colors: [], faces: 0, faceSize: 0, sharp: 100, rows: [n - 1, n], ...extra });
+  const index = {
+    version: footage.INDEX_VERSION,
+    model: "m",
+    root: "/x",
+    files: {
+      "a.mp4": {
+        file: "a.mp4", size: 1, mtimeMs: 1, duration: 10, width: 640, height: 360, fps: 30, hasAudio: true, transcribed: true, dim: 2,
+        shots: [
+          shot(1, { faces: 1, faceSize: 0.4, speech: "I will never go back there" }),
+          shot(2, { camera: "pan right", luma: 0.1 }),
+          shot(3, { end: 3.5, speech: "going home now" }),
+        ],
+      },
+    },
+  };
+  const vectors = () => new Float32Array([1, 0, 0, 1, 0.7, 0.7]);
+  const byPicture = footage.rankShots(index, vectors, { query: [0, 1] });
+  assert.equal(byPicture[0].shot.n, 2);
+  const byWords = footage.rankShots(index, vectors, { dialogue: "never go back" });
+  assert.equal(byWords[0].shot.n, 1);
+  assert.equal(byWords.length, 1, "dialogue-only search drops shots without the words");
+  assert.deepEqual(footage.rankShots(index, vectors, { query: [0, 1], filters: { shotType: "closeup" } }).map((r) => r.shot.n), [1]);
+  assert.deepEqual(footage.rankShots(index, vectors, { query: [0, 1], filters: { brightness: "dark" } }).map((r) => r.shot.n), [2]);
+  assert.deepEqual(footage.rankShots(index, vectors, { query: [0, 1], filters: { minDuration: 1, maxDuration: 1 } }), []);
+  assert.deepEqual(footage.rankShots(index, vectors, { query: [0, 1], filters: { exclude: ["a.mp4#2"], camera: "static" } }).map((r) => r.shot.n), [3, 1]);
+  assert.equal(footage.shotType({ faces: 1, faceSize: 0.15 }), "medium");
+  assert.equal(footage.shotType({ faces: 0, faceSize: 0 }), "wide");
+});
